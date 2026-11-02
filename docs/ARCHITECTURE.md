@@ -1,8 +1,8 @@
 # YiBot 平台技术架构文档
 
 > 医疗场景多 Agent 智能问诊平台 —— 三端协同架构
-> **Chatte 前端（React）· YiBot 后端（FastAPI + LangGraph）· MCP Tool Server（Spring AI）**
-> 文档基线：2026-10-07（S1 全局记忆 + S2 rights 私有记忆已合入；知识库权威源管道已上线）
+> **Chatte 前端（React）· APISIX 网关 · YiBot 后端（FastAPI + LangGraph）· MCP Tool Server（Spring AI）**
+> 文档基线：2026-11-02（生产化改造 `prod-arch-refactor` 已合入：JWT 双令牌 / APISIX 流量治理 / LLM 配额 / 四层归位 / TDD 106 测试）
 
 ---
 
@@ -28,38 +28,48 @@
                         ┌─────────────────────────────┐
                         │      Chatte 前端 :5173       │
                         │  React 19 + TS + Vite 8      │
-                        │  聊天 / 会话管理 / 登录       │
-                        │  知识库文档管理页(Admin)      │
+                        │  authFetch 注入 Bearer        │
+                        │  401 单飞续期 + 请求重放       │
                         └──────┬───────────────┬──────┘
-              /chat/* /user/*  │               │  /rag/admin/doc/*
+        /chat/* /user/*(Bearer)│               │  /rag/admin/doc/*
               (JSON, SSE 预留) │               │  (JSON, Vite 代理)
                                ▼               ▼
-        ┌──────────────────────────────┐   ┌───────────────────────────────┐
-        │      YiBot 后端 :8000        │   │   MCP Tool Server :8090 (Java) │
-        │  FastAPI + LangGraph 编排    │   │  Spring Boot + Spring AI MCP   │
-        │  Supervisor + 4 子 Agent     │   │  ┌─ MCP 工具(权益/门店/天气/KB) │
-        │  分层记忆 / 双层安全 / 状态机  │   │  ├─ 知识库权威源管道           │
-        └───────┬──────────────┬───────┘   │  │  (kb_doc → MQ → 双索引)     │
-                │              │           │  └─ 文档管理后台 REST           │
-     ┌──────────┘              │  MCP 调用  └───┬────────────┬─────────────┘
-     │ LangGraph Checkpointer  │  (SSE→Streamable│            │
-     ▼                         ▼  HTTP, per-call)│            │
-┌─────────┐  ┌───────┐   ┌─────────┐       ┌────▼────┐  ┌────▼─────┐  ┌──────────┐
-│ MySQL   │  │ Redis │   │ Nacos   │       │ RocketMQ│  │ Qdrant   │  │ DashScope│
-│ :3306   │  │ :6379 │   │ :8848   │       │ :8081   │  │ :6333    │  │ GLM/向量  │
-│ chatte  │  │ 会话   │   │ 服务发现 │       │ proxy   │  │ 向量库    │  │ API      │
-│ 库      │  │ 缓存   │   │         │       │ 文档事件 │  │ 1024维    │  │          │
-└─────────┘  └───────┘   └─────────┘       └─────────┘  └──────────┘  └──────────┘
-     ▲                                                        ▲
-     └────────────── kb_doc 权威源表（两服务共用 chatte 库）──────┘
+              ┌────────────────────────────┐   ┌───────────────────────────────┐
+              │  APISIX 网关 :9080（唯一入口）│   │   MCP Tool Server :8090 (Java) │
+              │  limit-concurrency/limit-req │   │  Spring Boot + Spring AI MCP   │
+              │  limit-count(redis)/breaker  │   │  ┌─ MCP 工具(权益/门店/天气/KB) │
+              │  cors 白名单（8000 不外露）   │   │  ├─ 知识库权威源管道           │
+              └──────────────┬───────────────┘   │  │  (kb_doc → MQ → 双索引)     │
+                             │                   │  └─ 文档管理后台 REST           │
+                             ▼                   │                                 │
+              ┌──────────────────────────────┐   │                                 │
+              │      YiBot 后端 :8000        │◄──┴───── MCP 调用（进程级网关）─────┐
+              │  FastAPI + LangGraph 编排    │        Nacos 订阅/熔断/LB/工具收敛   │
+              │  Supervisor + 4 子 Agent     │                                      │
+              │  JWT 双令牌 / Token 配额      │                                      │
+              │  分层记忆 / 双层安全 / 状态机  │                                      │
+              └───────┬────────────┬───────┘                                      │
+                      │            │                                               │
+         ┌────────────┘            │  ┌──────────┐  ┌──────────┐  ┌──────────┐    │
+         │ LangGraph Checkpointer  │  │          │  │          │  │          │    │
+         ▼                         ▼  ▼          ▼  ▼          ▼  ▼          ▼    │
+   ┌─────────┐  ┌─────────────────────┐  ┌─────────┐  ┌──────────┐  ┌──────────┐  │ │
+   │ MySQL   │  │ Redis               │  │ Nacos   │  │ RocketMQ │  │ Qdrant   │  │ │
+   │ :3306   │  │ :6379               │  │ :8848   │  │ :8081    │  │ :6333    │  │ │
+   │ chatte  │  │ 会话/令牌白名单黑名单 │  │ 服务发现 │  │ proxy    │  │ 向量库    │  │ │
+   │ 库      │  │ /配额/网关计数        │  │         │  │ 文档事件  │  │ 1024维   │  │ │
+   └─────────┘  └─────────────────────┘  └─────────┘  └──────────┘  └──────────┘  │ │
+        ▲                                                                        │ │
+        └────────────── kb_doc 权威源表（两服务共用 chatte 库）─────────────────────┘─┘
 ```
 
 ### 1.2 三端职责
 
 | 端 | 技术栈 | 职责 |
 |---|---|---|
-| **Chatte 前端** | React 19 / TypeScript / Vite 8 / react-router 7 | 问诊对话交互、会话列表/回放、登录（手机号+密码，登录即注册）、知识库文档管理界面（Admin 页直连 MCP Server） |
-| **YiBot 后端** | Python 3.13 / FastAPI / LangGraph / LangChain / GLM-4.7 | 多 Agent 编排核心：意图路由、症状采集、分诊、科普（调 MCP 检索）、权益预约状态机；图状态持久化、业务会话管理 |
+| **Chatte 前端** | React 19 / TypeScript / Vite 8 / react-router 7 | 问诊对话交互、会话列表/回放、JWT 登录（双令牌管理、401 单飞续期）、知识库文档管理界面（Admin 页直连 MCP Server） |
+| **APISIX 网关** | APISIX 3.x（standalone 或 etcd 模式）| 唯一对外入口：分层限流（并发/速率/IP 计数-Redis 共享）、熔断半开、CORS 白名单收敛；后端 8000 不外露 |
+| **YiBot 后端** | Python 3.13 / FastAPI / LangGraph / LangChain | 多 Agent 编排核心：意图路由、症状采集、分诊、科普、权益预约状态机；JWT 双令牌鉴权、LLM Token 配额、trace_id 全链路日志；图状态持久化、业务会话管理 |
 | **MCP Tool Server** | Java / Spring Boot / Spring AI MCP / langchain4j / RocketMQ 5 / Qdrant | 对外暴露 6 个 MCP 工具（权益/门店/天气/知识库检索）；知识库权威源管道（文档 → MQ → 向量+BM25 双索引）；文档管理后台 |
 
 ### 1.3 基础设施依赖
@@ -67,11 +77,12 @@
 | 组件 | 端口 | 用途 |
 |---|---|---|
 | MySQL 8（`chatte` 库） | 3306 | `user` / `session` / `session_message`（YiBot）；`kb_doc` 权威源 + `checkpoints`（LangGraph） |
-| Redis | 6379 | 会话元数据/消息缓存（15min 滑动过期） |
-| Nacos | 8848 | MCP Server 服务发现（健康实例过滤、多实例负载） |
+| Redis | 6379 | 会话缓存（15min 滑动）+ **令牌白名单/黑名单（auth:refresh:{jti} / auth:deny:{jti}）+ LLM 配额计数（quota:llm:{uid}:{date}）+ 网关 limit-count 共享计数** |
+| Nacos | 8848 | MCP Server 服务发现（订阅式、健康实例、熔断/LB） |
+| **APISIX + etcd** | **9080 / 2379** | **唯一入口网关：限流/熔断/CORS（配置见 `deploy/`，etcd 模式经 `scripts/apisix_admin_setup.py` 注入）** |
 | RocketMQ 5 (gRPC Proxy) | 8081 | 知识库文档变更事件（topic：`doc_chunk_vector_topic`，tag 区分事件类型） |
 | Qdrant | 6333 | 向量库（collection：`doc_rag_collection`，1024 维） |
-| DashScope | — | 对话 GLM-4.7（OpenAI 兼容）+ 向量 `text-embedding-v3`（两服务各自接入） |
+| DashScope | — | 对话 LLM（OpenAI 兼容，经 `config/settings.py` 集中配置，模型用稳定别名）+ 向量 `text-embedding-v3`（两服务各自接入） |
 
 
 ---
@@ -98,17 +109,18 @@
                   └─────────────────┘
 ```
 
-- **Supervisor 硬路由保证**（`agent/supervisor.py`）：关键词命中（急症/预约/科普等）直接指定 `next_agent`，LLM 仅在模糊意图时结构化决策——纯模型路由的漏判率被工程手段兜住。
-- **双层安全**（`agent/struct/safety.py`）：正则黑名单/急症关键词前置拦截（快、确定）+ LLM 结构化判定兜底（慢、泛化），`need_emergency` 贯穿全图，任何节点可触发紧急话术。
-- **分层记忆**（`agent/struct/memory.py`）：
+- **Supervisor 硬路由保证**（`orchestration/supervisor.py`）：关键词命中（急症/预约/科普等）直接指定 `next_agent`，LLM 仅在模糊意图时结构化决策——纯模型路由的漏判率被工程手段兜住。
+- **双层安全**（`orchestration/struct/safety.py`）：正则黑名单/急症关键词前置拦截（快、确定）+ LLM 结构化判定兜底（慢、泛化），`need_emergency` 贯穿全图，任何节点可触发紧急话术。
+- **分层记忆**（`orchestration/struct/memory.py`）：
   - S1 全局：15 轮滑窗 + 超窗折叠为摘要，防止长会话 token 爆炸；
   - S2 私有：`rights_memory` 镜像用户权益（列表/校验/锁定），跨轮预约流程中权益信息不丢失、不重复查询。
-- **跨请求 7 阶段预约状态机**（`agent/sub_agent/rights_agent.py` + checkpointer）：
+- **跨请求 7 阶段预约状态机**（`orchestration/sub_agent/rights_agent.py` + checkpointer）：
   `selecting_right → confirming_right → choosing_store → filling_info → submitting → submitted → appointing_success`，每阶段用户确认后推进，非法跳转被拒；下单成功进入 `submitted` 后跨请求等待机构确认。
+- **模型供给**（`orchestration/model_provider.py`）：懒代理消除模块级单例，`set_model()` 注入 mock 支撑单测；**12 个 Prompt 集中管理**（`orchestration/prompts/`，逐字版本化，医疗审计快照基础）。
 
 ### 2.2 类型与契约
 
-- **8 个 Pydantic Schema**（`agent/struct/schemas.py`）：`AgentDecision` / `EmergencyCheck` / `SymptomSummary` / `TriageResult` / `EducationDraft` / `AppointmentInfo` / `ChatResponse` / `SessionBrief`——所有 LLM 输出走结构化解析，解析失败自动降级纯文本，接口层永不裸奔。
+- **8 个 Pydantic Schema**（`orchestration/struct/schemas.py`）：`AgentDecision` / `EmergencyCheck` / `SymptomSummary` / `TriageResult` / `EducationDraft` / `AppointmentInfo` / `ChatResponse` / `SessionBrief`——所有 LLM 输出走结构化解析，解析失败自动降级纯文本，接口层永不裸奔。
 
 ### 2.3 双链路会话持久化
 
