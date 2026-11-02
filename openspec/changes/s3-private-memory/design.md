@@ -39,6 +39,7 @@
 | 5 | 槽位命名与结构 | A. `symptom_memory/education_memory/triage_memory`，结构 `{summary, messages}`（rights 另有 answered/appointing 业务位） | **A**：同构最小集；业务专用字段留给各 Agent 自行扩展位（dict 天然支持） |
 | 6 | 折叠 await 时机 | A. 节点内 await（同步阻塞当轮，rights 现状，低频）；B. create_task 后台折叠（镜像是私有副本无并发写者，但下一轮消费可能读到未折叠态） | **A：await 同步折叠**（行为确定性优先；折叠低频不构成延迟瓶颈） |
 | 7 | 测试策略 | A. 节点级两轮模拟：第一次 `node(state)` 取 update 合并进 state 再调第二次，验证记忆延续（免真实 Checkpointer/图构建）；B. MemorySaver 集成建图（需 mock 全部结构化输出路由，脆） | **A 为主**，真图集成归 e2e 回归 |
+| 8 | **sync 语义（S3 实施中对齐修正）** | A. 原 rights 尾段语义（"最后一条 AI 之后"）：用户消息被他 Agent 回复分隔时漏同步，违反 spec"镜像含全部用户消息"；B. 全量用户消息按 id 差集同步（保序幂等） | **B**（spec 为权威；rights 随通用件获得缺陷修复——等价范围限定为无分隔场景，分隔场景属缺陷修复，rights 特征测试已补断言） |
 
 ## 架构设计
 
@@ -102,7 +103,8 @@ orchestration/
 ```python
 # orchestration/struct/memory.py（模块级公开函数）
 init_private_memory(state, slot, defaults=None) -> dict   # 幂等初始化/容错
-sync_private_mirror(mem, state) -> dict                   # 尾部 Human 段按 id 幂等入镜
+sync_private_mirror(mem, state) -> dict                   # 全量用户消息差集同步（按 id 幂等；
+                                                          # S3 修正：原尾段语义漏分隔用户消息）
 fold_private_mirror(mem, model, fold_prompt, agent_name)  # 超限折叠/失败降级（async）
 append_to_mirror(mem, ai_msg) -> dict                     # 出口镜像追加
 private_messages(mem, prompt, summary_title) -> list      # [System(prompt+摘要背景), *镜像]

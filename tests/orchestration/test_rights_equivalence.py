@@ -43,6 +43,20 @@ def test_rights_sync_mirror_idempotent():
     assert [m.id for m in mem["messages"]] == ["h1", "h2"]
 
 
+def test_rights_sync_covers_separated_user_messages():
+    """S3 修正断言：被其他 Agent 回复分隔的用户消息不再漏同步（缺陷修复范围）。"""
+    state = {"messages": [
+        HumanMessage(content="我想预约洁牙", id="h1"),
+        AIMessage(content="【education】科普回复", id="a_edu"),
+        HumanMessage(content="就这周六吧", id="h2"),
+    ]}
+    mem = _mem()
+    rights_agent._sync_mirror(mem, state)
+    ids = [m.id for m in mem["messages"]]
+    assert "h1" in ids and "h2" in ids
+    assert all(m.id != "a_edu" for m in mem["messages"])
+
+
 def test_rights_emit_structure_unchanged():
     """统一出口产物结构：双写 + goto/extra 原样 + 业务字段完整保留。"""
     mem = _mem()

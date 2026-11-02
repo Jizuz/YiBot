@@ -86,16 +86,24 @@ def init_private_memory(state, slot: str, defaults: dict | None = None) -> dict:
 
 
 def sync_private_mirror(mem: dict, state) -> dict:
-    """② 把主信箱尾部新出现的用户消息(最后一条 AI 之后)补进私有镜像，幂等。"""
+    """② 把主信箱中尚未入镜的用户消息按原序补进私有镜像（按消息 id 幂等去重）。
+
+    语义对齐 spec"镜像含全部用户消息"（S3 对齐修正）：原 rights 实现
+    仅取"最后一条 AI 之后"的尾段，用户消息被其他子 Agent 回复分隔时会漏同步
+    （如：采集问→科普问答→继续描述症状，首条症状问句丢失）。修正为全量
+    用户消息差集同步——rights 随通用件一并获得该缺陷修复（其等价范围为
+    无分隔场景；分隔场景属缺陷修复而非行为变化，见 design 修订记录）。
+    """
     msgs = state["messages"]
-    idx = len(msgs)
-    while idx > 0 and isinstance(msgs[idx - 1], HumanMessage):
-        idx -= 1
-    fresh = list(msgs[idx:])
+    existing_ids = {
+        getattr(m, "id", None) for m in (mem.get("messages") or [])
+    } - {None}
+    fresh = [
+        m for m in msgs
+        if isinstance(m, HumanMessage) and getattr(m, "id", None) not in existing_ids
+    ]
     if fresh:
-        existing = mem.get("messages") or []
-        if not existing or getattr(existing[-1], "id", None) != getattr(fresh[-1], "id", None):
-            mem["messages"] = existing + fresh
+        mem["messages"] = (mem.get("messages") or []) + fresh
     return mem
 
 

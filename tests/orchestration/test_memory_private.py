@@ -89,7 +89,10 @@ def test_sync_picks_tail_human_run_after_last_ai():
     ]}
     mem = {"summary": None, "messages": []}
     sync_private_mirror(mem, state)
-    assert [m.id for m in mem["messages"]] == ["h2", "h3"]
+    # 全量用户消息语义（S3 修正）：含被 AI 回复分隔的问1
+    assert [m.id for m in mem["messages"]] == ["h1", "h2", "h3"]
+    # 他 Agent 回复不入镜
+    assert all(isinstance(m, HumanMessage) for m in mem["messages"])
 
 
 def test_sync_is_idempotent_by_message_id():
