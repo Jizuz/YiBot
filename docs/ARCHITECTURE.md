@@ -127,20 +127,50 @@
 ```
 LangGraph 图执行 ──▶ AIOMySQLSaver(checkpoints 表)   # 图状态/记忆/预约阶段，跨请求恢复
        │
-       └──────▶ Redis 15min 滑动缓存（manager/session_manager.py）
-                     └──▶ 异步批量落 MySQL(session / session_message)  # 业务侧会话列表/消息回放
+       └──────▶ Redis 15min 滑动缓存（data/session_manager.py · redis.asyncio 全异步）
+                     └──▶ 受控后台线程池落 MySQL(session / session_message)
+                          # 在途上限 1000 + 失败 ERROR 日志（禁止静默丢消息）
 ```
 
-两条链路解耦：图恢复不依赖业务表；业务回放不解析图状态。前端会话列表/历史接口（`/chat/session/*`）读业务链路。
+两条链路解耦：图恢复不依赖业务表；业务回放不解析图状态。前端会话列表/历史接口（`/chat/session/*`）读业务链路，**会话回放/关闭带属主校验**（非本人 404，数据隔离）。
 
-### 2.4 MCP 客户端（`tools/mcp.py`）
+### 2.4 MCP 客户端网关（`tools/mcp_gateway/`，进程级）
 
-- Nacos 按 `groupName/serviceName` 拉取**健康实例**列表，随机负载；
-- 传输协商：优先 SSE（`/sse`），失败自动降级 Streamable HTTP（同一 URL），覆盖 Spring AI MCP Server 的 `STREAMABLE` 协议；
-- **per-call 会话**：每次工具调用独立建立 MCP 会话用后即弃，无长连接状态，规避 keep-alive 断连与并发复用问题；
-- 含 SpringAI 兼容 monkeypatch（新版 spring-ai SSE 注释格式对齐）；
-- 本地兜底：`tools/mcp_tool.py`（FastMCP 天气工具）在 Nacos 不可用时以 stdio 起本地工具，开发环境零依赖。
+原 per-call「Nacos 发现 → 建连」已升级为进程级网关（`tools/mcp.py` 保留为兼容门面，既有调用方零改动）：
 
+| 模块 | 职责 |
+|---|---|
+| `nacos_subscriber` | **订阅式服务发现**：后台协程周期拉取（v1/v2 兼容、鉴权 token 缓存），diff 通知实例上下线；拉取失败保留旧快照不清空 |
+| `instance_registry` | 实例注册表 + 熔断（closed→open 连续 N 失败→half_open 冷却探测恢复）+ 负载均衡三策略（round_robin / random / least_conn 在途计数） |
+| `tool_registry` | 工具收敛：跨实例聚合去重、TTL 缓存、实例集变化即失效、动态生成 Pydantic 参数模型 |
+| `client` | SSE→Streamable HTTP 降级建连、SpringAI `structuredContent` 兼容 patch |
+| `gateway` | 调用链：本地参数校验 fail-fast → LB 选实例 → callTool → 失败换实例重试（`MCP_CALL_RETRIES`）→ 成败上报驱动熔断；`stats()` 全链路观测 |
+
+关键决策（离线自测 `scripts/test_mcp_gateway_offline.py` 14 项断言验证）：变更判定以注册表差集为准（防冷启动首次 diff 误清缓存）；半开实例优先探测（防熔断滞留 half_open）；异常分层（ToolNotFound / Validation / NoInstance / CallError，调用方可按类型降级）；lifespan 显式 start/stop + 懒启动兜底。
+
+本地兜底：`tools/mcp_tool.py`（FastMCP 天气工具，AMAP_KEY 走环境变量注入）在 Nacos 不可用时以 stdio 起本地工具，开发环境零依赖。
+
+### 2.5 四层架构与依赖方向（静态检查强制）
+
+```
+api（接入） → orchestration（编排） → model / tools（模型/工具） → data（数据）
+                 core / config（横切：安全/配额/日志/配置）被各层引用、零反向依赖
+```
+
+- 分层落位：`agent/→orchestration/`、`llm/→model/`、`database/+manager/+rag/→data/`（纯平移零逻辑改动，git 历史可追溯）；
+- `scripts/check_layering.py` 静态检查反向/跨层引用，当前全绿（可挂 CI）；
+- 装配：`main.py` lifespan 统一构造 graph / redis / checkpointer / 计量 worker / MCP 网关挂 `app.state`，模块级单例全部消除（`set_model()` 可注入 mock）。
+
+### 2.6 生产化横切能力（core/ + config/ + deploy/）
+
+| 能力 | 位置 | 要点 |
+|---|---|---|
+| JWT 双令牌鉴权 | `core/security.py` + `api/deps/auth.py` + `api/routes/auth.py` | 双密钥分离；校验链 签名→exp→type→黑名单→禁用复核；refresh Redis `GETDEL` 原子轮换（单次有效）；登出即刻吊销；登录即注册（bcrypt，存量明文不停机迁移）；Redis 白名单写失败降级 access-only；`AUTH_ENABLED` 止血开关 + query 过渡期兼容通道（带告警） |
+| APISIX 流量治理 | `deploy/`（standalone）+ `scripts/apisix_admin_setup.py`（etcd 模式注入） | `/chat/agent` 并发+速率+熔断（3 败→503 快速失败→10s 半开）；登录 20 次/分/IP（Redis 跨实例共享计数）；CORS 白名单收敛；SSE 参数预置；演练实录见 `deploy/DRILL.md` |
+| LLM Token 配额 | `core/quota.py` + `model/callbacks/token_meter.py` | 全局回调一处覆盖全部调用点；跨事件循环安全（线程回调经队列 + 常驻 worker，e2e 发现并修复）；超限**进图前拦截**（429 业务码，编排零调用）；按用户按日 Redis 计数 TTL 48h；`QUOTA_ENFORCE` 观察模式 |
+| 全链路可观测 | `core/logging.py` + `api/responses.py` | JSON 结构化日志 + trace_id（contextvar 贯穿请求→编排→模型→数据，纯 ASGI 中间件透传 `X-Request-Id`）；敏感字段自动脱敏；统一响应 `{code,msg,data,trace_id}`；业务码段化（40101~40105 / 42901 / 50000）；全局异常兜底不泄堆栈 |
+| 集中配置 | `config/settings.py` | pydantic-settings 单一来源，30+ 环境变量同名兼容（`JWT_SECRET`/`JWT_REFRESH_SECRET`/`LLM_DAILY_TOKEN_QUOTA` 等） |
+| 数据迁移 | `alembic/` + `scripts/migrate_*.py` | 001 mobile 唯一索引（前置去重脚本，软标记可逆）；002 删明文列备而不发；每日清尾扫描告警 |
 
 ---
 
@@ -159,10 +189,12 @@ src/
 ├── components/     # ChatWindow(对话窗) ConversationList(会话列表)
 │                   # LoginModal(登录) Header KnowledgeBaseModal UploadDocModal
 ├── pages/          # AdminDocListPage（知识库文档管理页）
-├── hooks/useAuth.ts# 登录态：localStorage 持久化 + 手机号/密码格式校验
-├── config/index.ts # 双后端寻址（见 3.4）
+├── hooks/useAuth.ts# 登录态：JWT 双令牌（走 /user/login，启动静默续期恢复）
+├── config/index.ts # 双后端寻址（见 3.4）+ api.user 四鉴权端点
 └── App.tsx         # 顶层状态编排：消息/会话/流式中断/历史加载
 ```
+
+> `src/api/` 新增三模块：`http.ts`（**authFetch**：Bearer 注入 / 401 单飞续期 / 重放一次 / 失败登出，手测 3 场景 + TSC 零错误）、`tokenStore.ts`（access 内存 + refresh 持久化 `chatte-refresh` + 旧键清理）、`auth.ts`（login/refresh/logout/fetchQuota）。原伪登录 `api/user.ts` 已删除。
 
 ### 3.2 会话双轨模型（App.tsx）
 
@@ -188,14 +220,17 @@ src/
 
 | 地址 | 目标 | 用途 |
 |---|---|---|
-| `VITE_API_BASE_URL` | YiBot `:8000` | `/chat/*`、`/user/*`（问诊、会话、登录） |
+| `VITE_API_BASE_URL` | APISIX 网关 `:9080`（网关上线前可直连 YiBot `:8000`） | `/chat/*`、`/user/*`（问诊、会话、鉴权，均带 Bearer） |
 | `VITE_RAG_API_BASE_URL` | MCP Server `:8090` | `/rag/admin/doc/*`（知识库文档管理，Admin 页直连 Java 服务） |
 
-开发环境 RAG 地址为空串走 Vite 代理（`/rag → 127.0.0.1:8090`）规避跨域；生产直连。
+开发环境 RAG 地址为空串走 Vite 代理（`/rag → 127.0.0.1:8090`）规避跨域；生产直连。切流/回退：改此环境变量即可（网关可整体摘除回直连 8000）。
 
-### 3.5 登录即注册
+### 3.5 JWT 登录（登录即注册 + 双令牌）
 
-`useAuth.login` → `loginOrRegister`（`/user/detail/mobile` 查询，404 则 `/user/add` 创建），手机号正则 `^1\d{10}$` 前端预校验，登录态仅存 localStorage。
+- `useAuth.login` → `POST /user/login`（响应无任何密码字段）：不存在自动注册、存在即校验，错误统一「手机号或密码错误」不区分存在性（防撞库）；
+- 令牌管理：**access 仅驻内存**（XSS 面最小），**refresh 持久化** `localStorage["chatte-refresh"]`（单用途轮换，窃取窗口极小）；用户展示信息缓存 `chatte-user`；
+- 启动静默恢复：页面刷新凭 refresh 续期，不打扰用户；401 由 `authFetch` 单飞续期 + 重放原请求；续期失败清理态跳登录；
+- 登出：调 `POST /user/logout` 服务端吊销（access 拉黑 + refresh 删除），并清理 `chatte-refresh` / `chatte-user` / 历史遗留键 `chatte-auth`（明文密码残留治理）。
 
 
 ---
@@ -269,17 +304,22 @@ src/
 
 ```
 用户输入
-  → Chatte streamChatReply（GET /chat/agent?question&session_id&user_id）
-  → YiBot api/chat.py：Redis 查会话 → 组装 ConsultState（含历史摘要+rights_memory）
-  → LangGraph.invoke（checkpointer 以 session_id 为 thread_id 自动恢复图状态）
+  → Chatte authFetch（GET /chat/agent?question&session_id + Authorization: Bearer）
+  → APISIX :9080（并发/速率限流 → 熔断检查 → CORS）→ YiBot :8000
+  → TraceId 中间件（生成/透传 trace_id，贯穿全部日志）
+  → get_current_user（签名→exp→type→黑名单→禁用复核，身份取令牌 uid）
+  → 配额前置检查（超限 429 业务码+话术，不进图）
+  → LangGraph.ainvoke（recursion_limit 兜底；checkpointer 以 user-{uid}-{sid} 恢复图状态）
   → supervisor：关键词硬路由 / LLM 结构化路由 → 子 Agent
       · symptom：多轮采集 → SymptomSummary
       · triage：分级 P0~P3 → need_emergency
-      · education：调 MCP search_knowledge_base（Nacos 发现 8090 → RRF 检索）→ 引用作答
+      · education：调 MCP search_knowledge_base（进程级网关：本地校验→LB→熔断重试）
+                   → 不可用降级本地 RAG（Chroma+BM25）→ 无覆盖安全转诊
       · rights：7 阶段状态机 + get_right_list/valid_right/appoint_service
-  → safety_guardian 兜底 → ChatResponse（结构化）
-  → 双链路落库（checkpoints / Redis→MySQL 异步）
-  → 前端解析 reply + need_emergency + active_agent 渲染
+  → safety_guardian 兜底 → 响应（reply + need_emergency + active_agent + trace_id）
+  → 全局 TokenMeter 回调异步入账（按用户按日）；剩余量低随回复预警
+  → 双链路落库（checkpoints / Redis→受控线程池→MySQL）
+  → 前端解析渲染；401 时单飞续期并重放
 ```
 
 ### 5.2 知识入库链路（Admin 页 → 检索可命中）
@@ -296,8 +336,8 @@ AdminDocListPage 上传/粘贴/抓取
 
 ```
 用户切换历史会话 → 前端判定非实时会话
-  → GET /chat/session/history → YiBot manager/session_manager
-  → MySQL session_message 回放（Redis 未命中时）
+  → GET /chat/session/history（Bearer）→ 属主校验（非本人 404）
+  → data/session_manager（threadpool 读 MySQL session_message 回放）
   → userContent/agentContent 成对渲染
 ```
 
@@ -309,18 +349,23 @@ AdminDocListPage 上传/粘贴/抓取
 
 | # | 亮点 | 出处 | 一句话价值 |
 |---|---|---|---|
-| 1 | **Supervisor 硬路由保证** | `agent/supervisor.py` | 关键词命中直接路由，LLM 只兜模糊意图——路由漏判被工程手段封死 |
-| 2 | **双层安全防线** | `agent/struct/safety.py` | 正则前置（快）+ LLM 结构化兜底（泛化），医疗安全不许单点 |
-| 3 | **分层记忆（S1 摘要折叠 + S2 权益私有镜像）** | `agent/struct/memory.py` | 长会话不爆 token；跨轮预约权益零丢失、零重复查询 |
-| 4 | **跨请求 7 阶段预约状态机** | `agent/sub_agent/rights_agent.py` | checkpointer 驱动，对话中断/重启后流程精确续走 |
-| 5 | **全链路 8 个 Pydantic Schema 契约** | `agent/struct/schemas.py` | LLM 输出全部结构化，解析失败自动降级，接口永不裸奔 |
-| 6 | **企业级 MCP 链路（Nacos+SSE→Streamable 降级+per-call 会话）** | `tools/mcp.py` | 服务发现、传输协商、无状态调用，Python 侧兼容 Spring AI 特有格式 |
+| 1 | **Supervisor 硬路由保证** | `orchestration/supervisor.py` | 关键词命中直接路由，LLM 只兜模糊意图——路由漏判被工程手段封死 |
+| 2 | **双层安全防线** | `orchestration/struct/safety.py` | 正则前置（快）+ LLM 结构化兜底（泛化），医疗安全不许单点 |
+| 3 | **分层记忆（S1 摘要折叠 + S2 权益私有镜像）** | `orchestration/struct/memory.py` | 长会话不爆 token；跨轮预约权益零丢失、零重复查询 |
+| 4 | **跨请求 7 阶段预约状态机** | `orchestration/sub_agent/rights_agent.py` | checkpointer 驱动，对话中断/重启后流程精确续走 |
+| 5 | **全链路 8 个 Pydantic Schema 契约** | `orchestration/struct/schemas.py` | LLM 输出全部结构化，解析失败自动降级，接口永不裸奔 |
+| 6 | **进程级 MCP 网关（订阅式发现+熔断+LB+工具收敛）** | `tools/mcp_gateway/`（`tools/mcp.py` 兼容门面） | 注册表差集判定、半开优先探测、异常分层降级、`stats()` 全链路观测 |
 | 7 | **知识库权威源管道** | MCP Server `KbDocService`/`RagDocChangeConsumer` | 单一写入口 + 事件驱动 + 幂等/二次比对 + 定时兜底重建，索引终态收敛 |
-| 8 | **混合检索（向量+BM25→RRF）与降级** | MCP Server `RagTool`；YiBot `rag/core/hybird.py`（Chroma 0.6 + BM25 0.4 本地降级） | 双路互为备份，`hitFrom` 可解释，空结果不编造 |
-| 9 | **双链路会话持久化** | `manager/session_manager.py` + `AIOMySQLSaver` | 图状态与业务回放解耦，各自演进互不绑架 |
+| 8 | **混合检索（向量+BM25→RRF）与降级** | MCP Server `RagTool`；YiBot `data/vectorstore/core/hybird.py`（Chroma 0.6 + BM25 0.4 本地降级） | 双路互为备份，`hitFrom` 可解释，空结果不编造 |
+| 9 | **双链路会话持久化** | `data/session_manager.py`（全异步）+ `AIOMySQLSaver` | 图状态与业务回放解耦，各自演进互不绑架 |
 | 10 | **前端会话双轨 + 临时 ID 迁移** | Chatte `App.tsx` | 实时会话不查库、历史会话库回放；新会话 ID 平滑迁移无闪烁 |
 | 11 | **前端 SSE 流式预留（含自动降级）** | Chatte `api/chat.ts` | 后端未流式也能跑，一旦升级零前端改动 |
 | 12 | **管理面与对话面隔离** | Chatte Admin 页直连 MCP Server 8090 | 文档运维流量不打扰问诊链路 |
+| 13 | **JWT 双令牌鉴权（前后端全链路）** | `core/security.py` + `api/deps/auth.py` + Chatte `src/api/{http,tokenStore,auth}.ts` | 双密钥分离 + 原子轮换 + 登出即吊销 + 401 单飞续期，query 冒充无效 |
+| 14 | **APISIX 流量治理** | `deploy/` + `scripts/apisix_admin_setup.py` | 长耗时 LLM 链路的并发/速率/计数分层限流 + 熔断半开；演练 21 次 429 / 熔断 32ms 快败 / 半开恢复全过 |
+| 15 | **LLM Token 配额** | `core/quota.py` + `model/callbacks/token_meter.py` | 一处回调全覆盖调用点、超限进图前拦截（编排零调用）、跨 loop 安全入账，成本可控 |
+| 16 | **全链路可观测** | `core/logging.py` + `api/responses.py` | trace_id 贯穿 + 敏感脱敏 + 统一业务码，慢轮次从「看日志猜」到「按 trace 定位」 |
+| 17 | **四层架构 + TDD 工程底座** | `scripts/check_layering.py` + `tests/`（106 项） | 依赖单向静态强制；TDD 红→绿可追溯；e2e 发现并修复 3 项真实缺陷（存量 RAG 崩溃/跨 loop 池污染等） |
 
 
 ---
@@ -330,14 +375,14 @@ AdminDocListPage 上传/粘贴/抓取
 | # | 限制 | 影响 | 位置 |
 |---|---|---|---|
 | 1 | 权益/预约 MCP 工具为 mock：`appoint_service` 无落库、无机构确认回传通道，`release_right`（释放权益）不存在 | 预约只到"提交成功"，超时取消/权益回滚全链路缺失（见 §8.2） | MCP Server `RightTool.java` |
-| 2 | 后端 `/chat/agent` 未流式（一次性 JSON） | 长回复等待感明显；前端已备好 SSE 消费能力 | YiBot `api/chat.py` |
+| 2 | 后端 `/chat/agent` 未流式（一次性 JSON） | 长回复等待感明显；前端与网关 SSE 参数均已就绪（`deploy/` 预置 300s/禁缓冲），后端补流式即点亮 | YiBot `api/chat.py` |
 | 3 | 图内回复不自动落业务库，依赖前端逐条上报 `message/save` | 前端漏报/异常退出时历史回放缺消息（双链路不一致窗口） | YiBot `api/chat.py` + Chatte `App.tsx` |
-| 4 | 接口无鉴权（user_id 明文参数）；前端登录态仅 localStorage | 任意 user_id 可读写他人会话，生产前必须补 token 鉴权 | 三端 |
+| 4 | ~~接口无鉴权~~ **✅ 已解决**（JWT 双令牌 + APISIX；会话属主校验；query 过渡期兼容通道） | 遗留：兼容通道下线（告警归零一个发布周期后移除）；httpOnly Cookie 方案登记 issue | 三端 |
 | 5 | MCP 路径依赖环境变量对齐：YiBot 默认拼 `/sse`，MCP Server 实际为 STREAMABLE `/mcp`（靠 SSE 失败→降级同 URL streamable 才通） | 配置错误时多一次失败重连；建议 `MCP_SSE_PATH=/mcp` 显式声明 | YiBot `tools/mcp.py`、MCP Server `application.yml` |
-| 6 | `graph.invoke` 未设 `config={"recursion_limit": ...}`；MCP 链路四层超时（Nacos/HTTP/MCP/LLM）未统一 | 极端循环或慢依赖时请求悬挂 | YiBot `api/chat.py`、`tools/mcp.py` |
+| 6 | ~~recursion_limit 缺失~~ **✅ 已解决**（`ORCH_RECURSION_LIMIT=25` 可配）；LLM 层超时/重试已可配（Settings）；MCP 网关超时统一 | 残余：网关 upstream 60s 默认超时需调 300s（etcd 模式经 Admin API） | YiBot `api/chat.py`、`model/provider.py` |
 | 7 | 工具调用无重试（网络抖动直接失败给到 LLM 兜底话术） | 可用性依赖单次成功率 | YiBot `tools/mcp.py` |
-| 8 | `chit_chat` / `search_agent`（联网 Tavily）已实现未挂载到路由表 | 闲聊与联网搜索场景实际不可达 | YiBot `agent/supervisor.py` |
-| 9 | MCP Server `application.yml` 提交了明文 DashScope API Key（及 Nacos/MySQL 弱口令） | **凭据泄露风险，须立即轮换并改环境变量注入** | MCP Server `application.yml` |
+| 8 | `chit_chat` / `search_agent`（联网 Tavily）已实现未挂载到路由表 | 闲聊与联网搜索场景实际不可达 | YiBot `orchestration/supervisor.py` |
+| 9 | 密钥治理：YiBot 侧 **✅ 已出库**（`.env.dev` 含 5 密钥 + 高德 Key 移出 git 追踪，`.gitignore` 规范 + `.env.example` 模板）| 残余：git **历史**中的密钥仍需各平台轮换作废；MCP Server `application.yml` 明文 Key 待轮换 | MCP Server `application.yml` |
 | 10 | 医疗合规审计缺失：无全链路操作留痕、无模型版本/prompt 版本快照 | 生产化前置项 | 三端 |
 
 
@@ -402,15 +447,16 @@ data: [DONE]
 
 ### 8.5 安全与合规
 
-- **鉴权**：JWT（登录颁发，`/chat/*`、`/rag/admin/*` 统一校验），前端 fetch 封装注入 Authorization；
+- ~~**鉴权**：JWT（登录颁发，`/chat/*`、`/rag/admin/*` 统一校验），前端 fetch 封装注入 Authorization~~ **✅ 已落地**（双令牌 + 网关 + 属主校验，见 §2.6/§3.5）；
 - **Agent 评测与红队**：分诊准确率评测集（P0~P3 标注语料）、越权/诱导/幻觉红队用例回归；
-- **审计合规**：全链路操作留痕（谁在何时问了什么、引用了哪篇文档、调用了哪个工具）、模型与 prompt 版本快照，满足医疗可追溯要求。
+- **审计合规**：全链路操作留痕已有基础（trace_id + 结构化日志 + prompt 集中版本化），待补：模型版本快照、引用文档/工具调用留痕入库。
 
 ### 8.6 工程化与可观测
 
-- **统一超时/重试**：MCP 四层超时对齐、工具调用引入 `tenacity` 指数退避、`graph.invoke` 补 `recursion_limit`（低垂果实，可先行）；
-- **全链路追踪**：LangSmith 或 OpenTelemetry（trace_id 贯穿 Chatte→YiBot→MCP Server→Qdrant/MQ），慢轮次定位从"看日志猜"变为"看瀑布图"；
-- **CI/CD 与容器化**：三端镜像化（前端 Nginx / YiBot uv / MCP Server JRE），docker-compose 一键起全套依赖（MySQL/Redis/Nacos/RocketMQ/Qdrant）。
+- ~~`graph.invoke` 补 `recursion_limit`（低垂果实）~~ **✅ 已落地**（`ORCH_RECURSION_LIMIT` 可配）；LLM 超时/重试/温度已走 Settings；
+- ~~统一超时/重试~~ MCP 调用已具备失败换实例重试 + 熔断；工具级 `tenacity` 指数退避待引入；
+- ~~CI/CD 与容器化~~ 已有：pytest 106 项 + `check_layering.py` 依赖检查 + `DRILL.md` 网关演练基线；待补：CI 流水线、三端镜像化（前端 Nginx / YiBot uv / MCP Server JRE）、docker-compose 一键起全套依赖；
+- **全链路追踪**：trace_id 已贯穿三端（结构化日志）；LangSmith 或 OpenTelemetry 瀑布图为下一步。
 
 ### 8.7 能力扩展
 
@@ -426,8 +472,9 @@ data: [DONE]
 
 | 服务 | 端口 | 关键配置 |
 |---|---|---|
-| Chatte 前端 | 5173（dev） | `VITE_API_BASE_URL`（YiBot）、`VITE_RAG_API_BASE_URL`（MCP Server） |
-| YiBot 后端 | 8000 | `GLM_API_KEY`、`MYSQL_*`、`REDIS_*`、`NACOS_*`、`MCP_SSE_PATH`（建议 `/mcp`）、`RAG_SWITCH` 等 20+ 项，见 README「快速开始」 |
+| Chatte 前端 | 5173（dev） | `VITE_API_BASE_URL`（**网关 :9080**）、`VITE_RAG_API_BASE_URL`（MCP Server） |
+| **APISIX 网关** | **9080（入口）/ 9180（Admin API）** | `deploy/`（standalone：routes.yaml）；etcd 模式：`APISIX_ADMIN_KEY`/`APISIX_REDIS_PASSWORD` + `scripts/apisix_admin_setup.py` 注入 |
+| YiBot 后端 | 8000（不外露） | `config/settings.py` 集中：`GLM_*`、`MYSQL_*`、`REDIS_*`、`NACOS_*`、`AMAP_KEY`、`JWT_SECRET`/`JWT_REFRESH_SECRET`、`JWT_*_TTL`、`LLM_DAILY_TOKEN_QUOTA`、`AUTH_ENABLED`、`QUOTA_ENFORCE` 等，模板见 `.env.example` |
 | MCP Tool Server | 8090 | `spring.ai.mcp.server`（STREAMABLE `/mcp`）、`rocketmq.proxy-endpoint`、`qdrant.rest-url`、`dashscope.*`、`rag.recall.*`（**API Key 应改环境变量注入**） |
 
 ### 9.2 启动顺序建议
@@ -435,9 +482,11 @@ data: [DONE]
 ```
 1. 基础设施：MySQL → Redis → Nacos → RocketMQ(proxy) → Qdrant
 2. MCP Tool Server（等 Nacos 注册完成，含 BM25 首建）
-3. YiBot 后端（uvicorn main:app）
-4. Chatte 前端（npm run dev）
-5. 知识库预填充：Admin 页上传文档 → 观察 MQ 消费日志 → education Agent 验证召回
+3. YiBot 后端（uvicorn main:app --host 0.0.0.0 --port 8000）
+4. APISIX 网关（deploy/ compose 或 apisix_admin_setup.py 注入；压测/熔断演练见 DRILL.md）
+5. Chatte 前端（npm run dev，VITE_API_BASE_URL 切网关 9080）
+6. 知识库预填充：Admin 页上传文档 → 观察 MQ 消费日志 → education Agent 验证召回
+7. 验收冒烟：登录 → 带令牌问诊 → /user/quota 看 token 计量增长（README §6.3 一分钟链路）
 ```
 
 ### 9.3 相关文档
@@ -448,7 +497,7 @@ data: [DONE]
 
 ---
 
-*本文档基于代码现状编写，所有亮点与限制均标注代码出处；§8 为规划项，落地前请以最新代码为准。*
+*本文档基于代码现状编写，所有亮点与限制均标注代码出处；基线 2026-11-02（生产化改造合入后）。§8 为规划项，落地前请以最新代码为准；生产化全过程与实施差异见 [`技改.md`](../技改.md) §9。*
 
 
 
