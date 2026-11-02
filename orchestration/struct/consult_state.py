@@ -18,3 +18,7 @@ class ConsultState(TypedDict):
     global_summary: str | None   # Supervisor 全局汇总记忆: 主信箱超出滚动窗口的旧消息折叠而来(仅 supervisor 维护)
     rights_memory: dict | None   # rights_agent 私有记忆(仅 rights_agent 读写, supervisor 只读 appointing 做硬路由):
                                  # {summary: 历史折叠摘要, messages: 对话镜像, answered: 守卫标记, appointing: 预约槽位状态机}
+    # S3 同构私有记忆（各槽仅对应 Agent 读写，Supervisor 不消费；结构 {summary, messages}）
+    symptom_memory: dict | None      # symptom_agent 私有记忆（症状细节与采集进度折叠）
+    education_memory: dict | None    # education_agent 私有记忆（已推荐主题与偏好折叠）
+    triage_memory: dict | None       # triage_agent 私有记忆（历史分诊结论折叠）

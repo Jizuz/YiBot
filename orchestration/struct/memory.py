@@ -38,14 +38,18 @@ def _fmt_msg(m) -> str:
     return f"{role}: {m.content}"
 
 
-async def fold_messages(model, fold_part: list, existing_summary: str | None) -> str | None:
-    """把 fold_part 归档进摘要，返回新摘要；空输入或失败返回 None 之外的降级由调用方处理。"""
+async def fold_messages(model, fold_part: list, existing_summary: str | None, fold_prompt: str | None = None) -> str | None:
+    """把 fold_part 归档进摘要，返回新摘要；空输入或失败返回 None 之外的降级由调用方处理。
+
+    fold_prompt 缺省用全局 FOLD_PROMPT（Supervisor/沿用方不变）；
+    子 Agent 私有记忆传入领域侧重模板。
+    """
     if not fold_part:
         return existing_summary
     conversation = "\n".join(_fmt_msg(m) for m in fold_part)
     try:
         resp = await model.ainvoke([
-            SystemMessage(content=FOLD_PROMPT.format(
+            SystemMessage(content=(fold_prompt or FOLD_PROMPT).format(
                 existing=existing_summary or "（暂无）",
                 conversation=conversation,
             )),
@@ -58,3 +62,124 @@ async def fold_messages(model, fold_part: list, existing_summary: str | None) ->
 def background_block(summary: str | None, title: str = "会话背景摘要（此前对话的记忆）") -> str:
     """把摘要格式化为可拼进 System Prompt 的背景段；无摘要返回空串。"""
     return f"\n\n## {title}\n{summary}" if summary else ""
+
+
+# ==================== 子 Agent 私有记忆四件套（S3，spec: agent-private-memory） ====================
+# 自 rights_agent 同构上提（等价语义），四函数为全子 Agent 私有记忆的唯一实现来源。
+
+import logging  # noqa: E402
+
+_logger = logging.getLogger("yibot.memory")
+
+
+def init_private_memory(state, slot: str, defaults: dict | None = None) -> dict:
+    """① 幂等初始化私有记忆槽：缺失/类型异常重置为默认结构，存在则补缺键。"""
+    base = {"summary": None, "messages": []}
+    if defaults:
+        base.update(defaults)
+    mem = state.get(slot) if hasattr(state, "get") else None
+    if isinstance(mem, dict):
+        for key, value in base.items():
+            mem.setdefault(key, value)
+        return mem
+    return dict(base)
+
+
+def sync_private_mirror(mem: dict, state) -> dict:
+    """② 把主信箱尾部新出现的用户消息(最后一条 AI 之后)补进私有镜像，幂等。"""
+    msgs = state["messages"]
+    idx = len(msgs)
+    while idx > 0 and isinstance(msgs[idx - 1], HumanMessage):
+        idx -= 1
+    fresh = list(msgs[idx:])
+    if fresh:
+        existing = mem.get("messages") or []
+        if not existing or getattr(existing[-1], "id", None) != getattr(fresh[-1], "id", None):
+            mem["messages"] = existing + fresh
+    return mem
+
+
+async def fold_private_mirror(mem: dict, model, fold_prompt: str, agent_name: str) -> None:
+    """③ 私有镜像超限时把头部折叠进私有摘要(失败降级丢弃头部，保住最新问答)。"""
+    msgs = mem.get("messages") or []
+    if len(msgs) <= PRIVATE_MSG_LIMIT:
+        return
+    head, tail = msgs[:-PRIVATE_KEEP_TAIL], msgs[-PRIVATE_KEEP_TAIL:]
+    new_summary = await fold_messages(model, head, fold_prompt, mem.get("summary"))
+    logger = _logger.getChild(agent_name)
+    if new_summary is None:
+        logger.warning(
+            "%s 私有记忆摘要失败，降级直接丢弃较旧消息", agent_name,
+            extra={"event": "private_fold", "agent": agent_name, "degraded": True,
+                   "folded": len(head)},
+        )
+    else:
+        logger.info(
+            "%s 私有记忆折叠 %d 条", agent_name, len(head),
+            extra={"event": "private_fold", "agent": agent_name, "degraded": False,
+                   "folded": len(head)},
+        )
+        mem["summary"] = new_summary
+    mem["messages"] = tail
+
+
+def append_to_mirror(mem: dict, ai_msg) -> dict:
+    """④ 出口双写底层：把本 Agent 回复追加进私有镜像。"""
+    (mem.setdefault("messages", [])).append(ai_msg)
+    return mem
+
+
+def private_messages(mem: dict, prompt: str, summary_title: str) -> list:
+    """消费侧单一来源：[System(主prompt + 私有摘要背景)] + 私有镜像（不含他 Agent 回复）。"""
+    return [
+        SystemMessage(content=prompt + background_block(mem.get("summary"), summary_title)),
+        *(mem.get("messages") or []),
+    ]
+
+
+# ---- 领域折叠模板（S3：领域侧重；rights 继续使用 FOLD_PROMPT，行为不变） ----
+
+SYMPTOM_FOLD_PROMPT = """你是症状采集记忆管理器。请把【已有摘要】与【待归档对话】合并为一份新的摘要，供症状采集延续使用。
+
+要求：
+- 重点保留症状事实：部位、性质、时长、频率、诱因、伴随症状、严重程度变化、已用药与效果
+- 保留采集进度：已确认维度、待确认维度、当前追问到哪一步
+- 保留用户身份相关表述与时间线
+- 丢弃寒暄与重复
+- 用第三人称中文简洁陈述，不超过300字
+
+【已有摘要】
+{existing}
+
+【待归档对话】
+{conversation}"""
+
+EDUCATION_FOLD_PROMPT = """你是健康科普服务记忆管理器。请把【已有摘要】与【待归档对话】合并为一份新的摘要，供科普服务延续使用。
+
+要求：
+- 重点保留已推荐过的科普主题与要点（避免重复推荐）
+- 保留用户健康关注点、知识偏好与理解水平线索
+- 保留检索未覆盖而转分诊的问题（后续不再重复尝试同题科普）
+- 丢弃寒暄与重复
+- 用第三人称中文简洁陈述，不超过300字
+
+【已有摘要】
+{existing}
+
+【待归档对话】
+{conversation}"""
+
+TRIAGE_FOLD_PROMPT = """你是分诊记录管理器。请把【已有摘要】与【待归档对话】合并为一份新的摘要，供后续分诊对照使用。
+
+要求：
+- 重点保留历史分诊结论：紧急级别、推荐科室、行动建议与判断依据
+- 保留结论间的变化与原因（用户补充信息后级别调整等）
+- 保留用户对结论的反馈（是否已就医、是否认可）
+- 丢弃寒暄与重复
+- 用第三人称中文简洁陈述，不超过300字
+
+【已有摘要】
+{existing}
+
+【待归档对话】
+{conversation}"""

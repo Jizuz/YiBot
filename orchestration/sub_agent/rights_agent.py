@@ -9,10 +9,12 @@ from langgraph.types import Command
 
 from orchestration.struct.consult_state import ConsultState
 from orchestration.struct.memory import (
-    PRIVATE_KEEP_TAIL,
-    PRIVATE_MSG_LIMIT,
+    FOLD_PROMPT,
+    append_to_mirror,
     background_block,
-    fold_messages,
+    fold_private_mirror,
+    init_private_memory,
+    sync_private_mirror,
 )
 from orchestration.struct.schemas import AppointingTurn, RightMatch, RightsIntent
 from orchestration.model_provider import get_orch_model as _get_model
@@ -91,48 +93,25 @@ def _merge_slots(appointing: dict, turn) -> dict:
 # ==================== rights_agent 私有记忆 ====================
 
 def _init_mem(state: ConsultState) -> dict:
-    """初始化私有记忆结构: {summary, messages, answered, appointing}。"""
-    mem = state.get("rights_memory")
-    if isinstance(mem, dict):
-        mem.setdefault("summary", None)
-        mem.setdefault("messages", [])
-        mem.setdefault("answered", False)
-        mem.setdefault("appointing", None)
-        return mem
-    return {"summary": None, "messages": [], "answered": False, "appointing": None}
+    """初始化私有记忆结构: {summary, messages, answered, appointing}。（S3：改调通用四件套，语义等价）"""
+    return init_private_memory(
+        state, "rights_memory", defaults={"answered": False, "appointing": None}
+    )
 
 
 def _sync_mirror(mem: dict, state: ConsultState) -> dict:
-    """把主agent尾部新出现的用户消息(最后一条 AI 之后)补进私有镜像，幂等。"""
-    msgs = state["messages"]
-    idx = len(msgs)
-    while idx > 0 and isinstance(msgs[idx - 1], HumanMessage):
-        idx -= 1
-    fresh = list(msgs[idx:])
-    if fresh:
-        existing = mem.get("messages") or []
-        if not existing or getattr(existing[-1], "id", None) != getattr(fresh[-1], "id", None):
-            mem["messages"] = existing + fresh
-    return mem
+    """把主agent尾部新出现的用户消息(最后一条 AI 之后)补进私有镜像，幂等。（S3：改调通用件）"""
+    return sync_private_mirror(mem, state)
 
 
 async def _fold_mirror(mem: dict) -> None:
-    """私有镜像超限时把头部折叠进 mem.summary(摘要失败降级丢弃头部，保住最新问答)。"""
-    msgs = mem.get("messages") or []
-    if len(msgs) <= PRIVATE_MSG_LIMIT:
-        return
-    head, tail = msgs[:-PRIVATE_KEEP_TAIL], msgs[-PRIVATE_KEEP_TAIL:]
-    new_summary = await fold_messages(model, head, mem.get("summary"))
-    if new_summary is None:
-        logger.info("警告：rights 私有记忆摘要失败，降级直接丢弃较旧消息")
-    else:
-        mem["summary"] = new_summary
-    mem["messages"] = tail
+    """私有镜像超限时把头部折叠进 mem.summary(摘要失败降级丢弃头部，保住最新问答)。（S3：改调通用件，rights 继续用 FOLD_PROMPT 保持行为不变）"""
+    await fold_private_mirror(mem, model, FOLD_PROMPT, "rights")
 
 
 def _rights_emit(mem: dict, ai_msg: AIMessage, goto: str, extra: dict | None = None) -> Command:
-    """rights_agent 统一出口：回复双写(主agent + 私有镜像)，并整体持久化 rights_memory。"""
-    (mem.setdefault("messages", [])).append(ai_msg)
+    """rights_agent 统一出口：回复双写(主agent + 私有镜像)，并整体持久化 rights_memory。（镜像追加改调通用件）"""
+    append_to_mirror(mem, ai_msg)
     update = {"messages": [ai_msg], "rights_memory": mem}
     if extra:
         update.update(extra)
