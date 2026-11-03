@@ -433,8 +433,8 @@ data: [DONE]
 
 ### 8.3 记忆体系演进
 
-- **S3（同构私有记忆）**：symptom / education / triage 各自增加私有记忆槽（症状采集断点续问、科普不重复推、分诊结论沉淀），复用 S2 `rights_memory` 的成熟模式；
-- **S4（类型化记忆）**：`rights_memory` 从 dict 升级为 Pydantic 模型，schema 校验前置到记忆读写；
+- ~~**S3（同构私有记忆）**：symptom / education / triage 各自增加私有记忆槽（症状采集断点续问、科普不重复推、分诊结论沉淀），复用 S2 `rights_memory` 的成熟模式~~ **✅ 已落地**（`openspec/changes/s3-private-memory`：四件套单一来源 `struct/memory.py`、全量用户消息镜像（含 S3 对齐修正——原 rights 尾段语义漏分隔用户消息）、领域折叠摘要 ×3、10 出口双写、消费私有视图隔离他 Agent 回复；e2e 断点续问验证通过）；
+- **S4（类型化记忆）**：`rights_memory` 等槽位从 dict 升级为 Pydantic 模型，schema 校验前置到记忆读写；
 - **长期用户健康画像**：跨会话聚合（既往分诊史/过敏史/慢病标签），入库独立 `user_profile` 表，问诊时注入 Supervisor 与 symptom/triage 的上下文——从"记得这轮对话"进化到"记得这个用户"。
 
 

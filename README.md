@@ -273,8 +273,9 @@ curl http://127.0.0.1:9080/user/quota -H "Authorization: Bearer ..."
 |---|---|---|
 | S1 | Supervisor 全局记忆（滚动窗口+折叠摘要） | ✅ e2e 验证 |
 | S2 | rights 私有记忆 + 预约状态机 | ✅ e2e 验证 |
+| **S3** | **symptom/education/triage 同构私有记忆**（四件套单一来源 + 全量用户消息镜像 + 领域折叠摘要 + 10 出口双写；e2e 断点续问验证：切科普后无缝续问、不重复维度） | **✅ 已交付（`openspec/changes/s3-private-memory`，147 测试全绿）** |
 | 生产化 | JWT 双令牌 / APISIX / 配额 / 四层归位 / TDD | ✅ 24 任务交付（`openspec/changes/prod-arch-refactor`） |
-| S3 | symptom / education / triage 同构私有记忆 | 待启动 |
+| S4 | 类型化记忆（dict→Pydantic） | 待启动 |
 | P5+ | SSE 流式（前端已就绪，网关参数已预置）、CI/CD、OTel 追踪 | 待启动 |
 | 远期 | Temporal 预约全生命周期、检索 Rerank、用户健康画像 | 规划（`docs/ARCHITECTURE.md` §8） |
 

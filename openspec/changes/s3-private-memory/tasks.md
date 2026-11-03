@@ -8,14 +8,14 @@
 
 | 序号 | 任务描述 | 关联spec | 优先级 | 预估工时 | 交付物 | 依赖任务 |
 | ---- | -------- | -------- | ------ | -------- | ------ | -------- |
-| T1 | [测试+实现] 四件套通用化：`struct/memory.py` 新增 `init_private_memory / sync_private_mirror / fold_private_mirror / append_to_mirror / private_messages` + SYMPTOM/EDUCATION/TRIAGE 三份领域折叠模板；红测试 `test_memory_private.py`（init 幂等容错 / sync 按 id 幂等且仅取尾部 Human 段 / fold 保尾8+摘要合并+失败降级丢头 / private_messages 构造） | agent-private-memory | P0 | 4h | memory.py + `tests/orchestration/test_memory_private.py` | — |
-| T2 | [实现] `ConsultState` 新增 `symptom_memory / education_memory / triage_memory` 三槽位（dict，注释约定"仅对应 Agent 读写，Supervisor 不消费"） | agent-private-memory | P0 | 0.5h | consult_state.py | — |
-| T3 | [测试+实现] rights 等价切换：`_init_mem/_sync_mirror/_fold_mirror` 删除改调通用件、`_rights_emit` 底层 append 换 `append_to_mirror`（**其余零逻辑 diff**）；红测试 `_rights_emit` 产物结构断言（双写+goto/extra 原样+answered/appointing 完整）+ 意图/生成输入构造不变断言 | agent-private-memory | P0 | 2h | rights_agent.py + 单测 | T1 |
-| T4 | [测试+实现] symptom 接入：入口四件套（init→sync→fold）→ 追问/硬上限总结/判断器三处输入切 `private_messages` 私有视图 → 3 个 Command 出口（硬上限→supervisor / 追问→`__end__` / 完成→supervisor）双写；红测试：输入捕获（含镜像+摘要背景、不含他 Agent 回复）+ 3 出口 update 含槽位 + 两轮模拟记忆延续 + symptom_summary 产出不变 | agent-private-memory | P1 | 3h | symptom_agent.py + 单测 | T1, T2 |
-| T5 | [测试+实现] triage 接入：入口四件套 → 分诊输入切私有视图（TRIAGE_PROMPT + symptom_summary 段 + 私有摘要背景 + 镜像）→ 3 个出口（规则 P0→emergency / LLM P0→emergency / P1~P3→supervisor）双写；红测试：同 T4 口径 + 紧急通道（pre_triage_check 命中）出口亦双写 + 二次分诊摘要可见断言 | agent-private-memory | P1 | 2h | triage_agent.py + 单测 | T1, T2 |
-| T6 | [测试+实现] education 接入：入口四件套 → 生成输入切私有视图（检索资料段 + 私有摘要背景 + 镜像；**检索 query 仍取主信箱最后一条用户消息**）→ 4 个出口（未覆盖 handoff / 越界 handoff / 需就医 handoff / 正常→supervisor）双写；红测试：同 T4 口径 + handoff 回复入镜断言 + query 行为不变 | agent-private-memory | P1 | 3h | education_agent.py + 单测 | T1, T2 |
-| T7 | [验证] 静态回归门禁：pytest 全绿（106+新增）；`check_layering.py` 通过；grep 核查 ①三 Agent 文件内 `*state["messages"]` 清零 ②`supervisor.py` 零新槽引用 ③主 prompt 文件（prompts/symptom|triage|education.py）零 diff | agent-private-memory | P1 | 1h | 回归记录 | T3~T6 |
-| T8 | [验证] e2e 门禁与文档（真实环境）：三链路行为对照 + 断点续问脚本（采集→问科普→切回不重复追问）+ 科普不重复推场景 + rights 权益链路前后输出对照；README §9 与 ARCHITECTURE §8.3 演进状态更新 | agent-private-memory | P2 | 3h | e2e 记录 + 文档更新 | T7 |
+| T1 | ✅[测试+实现] 四件套通用化：`struct/memory.py` 新增 `init_private_memory / sync_private_mirror / fold_private_mirror / append_to_mirror / private_messages` + SYMPTOM/EDUCATION/TRIAGE 三份领域折叠模板；红测试 `test_memory_private.py`（init 幂等容错 / sync 按 id 幂等且仅取尾部 Human 段 / fold 保尾8+摘要合并+失败降级丢头 / private_messages 构造） | agent-private-memory | P0 | 4h | memory.py + `tests/orchestration/test_memory_private.py` | — |
+| T2 | ✅[实现] `ConsultState` 新增 `symptom_memory / education_memory / triage_memory` 三槽位（dict，注释约定"仅对应 Agent 读写，Supervisor 不消费"） | agent-private-memory | P0 | 0.5h | consult_state.py | — |
+| T3 | ✅[测试+实现] rights 等价切换：`_init_mem/_sync_mirror/_fold_mirror` 删除改调通用件、`_rights_emit` 底层 append 换 `append_to_mirror`（**其余零逻辑 diff**）；红测试 `_rights_emit` 产物结构断言（双写+goto/extra 原样+answered/appointing 完整）+ 意图/生成输入构造不变断言 | agent-private-memory | P0 | 2h | rights_agent.py + 单测 | T1 |
+| T4 | ✅[测试+实现] symptom 接入：入口四件套（init→sync→fold）→ 追问/硬上限总结/判断器三处输入切 `private_messages` 私有视图 → 3 个 Command 出口（硬上限→supervisor / 追问→`__end__` / 完成→supervisor）双写；红测试：输入捕获（含镜像+摘要背景、不含他 Agent 回复）+ 3 出口 update 含槽位 + 两轮模拟记忆延续 + symptom_summary 产出不变 | agent-private-memory | P1 | 3h | symptom_agent.py + 单测 | T1, T2 |
+| T5 | ✅[测试+实现] triage 接入：入口四件套 → 分诊输入切私有视图（TRIAGE_PROMPT + symptom_summary 段 + 私有摘要背景 + 镜像）→ 3 个出口（规则 P0→emergency / LLM P0→emergency / P1~P3→supervisor）双写；红测试：同 T4 口径 + 紧急通道（pre_triage_check 命中）出口亦双写 + 二次分诊摘要可见断言 | agent-private-memory | P1 | 2h | triage_agent.py + 单测 | T1, T2 |
+| T6 | ✅[测试+实现] education 接入：入口四件套 → 生成输入切私有视图（检索资料段 + 私有摘要背景 + 镜像；**检索 query 仍取主信箱最后一条用户消息**）→ 4 个出口（未覆盖 handoff / 越界 handoff / 需就医 handoff / 正常→supervisor）双写；红测试：同 T4 口径 + handoff 回复入镜断言 + query 行为不变 | agent-private-memory | P1 | 3h | education_agent.py + 单测 | T1, T2 |
+| T7 | ✅[验证] 静态回归门禁：pytest 全绿（106+新增）；`check_layering.py` 通过；grep 核查 ①三 Agent 文件内 `*state["messages"]` 清零 ②`supervisor.py` 零新槽引用 ③主 prompt 文件（prompts/symptom|triage|education.py）零 diff | agent-private-memory | P1 | 1h | 回归记录 | T3~T6 |
+| T8 | ✅[验证] e2e 门禁与文档（真实环境）：三链路行为对照 + 断点续问脚本（采集→问科普→切回不重复追问）+ 科普不重复推场景 + rights 权益链路前后输出对照；README §9 与 ARCHITECTURE §8.3 演进状态更新 | agent-private-memory | P2 | 3h | e2e 记录 + 文档更新 | T7 |
 
 ### 任务细分说明
 
