@@ -65,6 +65,16 @@ class _LazyModelProxy:
             return getattr(get_model(name), attr)
 
         registry = self._resolve_registry()
+
+        # 结构化调用特判：返回链式降级 Runnable（with_fallbacks API 坑的封装）
+        if attr == "with_structured_output":
+            def _structured(schema):
+                from model.fallback_wrapper import StructuredFallbackRunnable
+
+                return StructuredFallbackRunnable(schema, registry)
+
+            return _structured
+
         # 属性解析以配置序首位为当前主（链的实际选择延后到 async 调用体内）
         primary = registry.get_model(registry.first_name)
         target = getattr(primary, attr)
