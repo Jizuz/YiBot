@@ -10,8 +10,19 @@ from orchestration.struct.schemas import EducationResult, KBSearchPlan
 from orchestration.model_provider import get_orch_model as _get_model
 from data.vectorstore.core.hybird import format_retrieved_context
 from data.vectorstore.core.hybird import HybridRetriever
+from orchestration.struct.memory import (
+    EDUCATION_FOLD_PROMPT,
+    append_to_mirror,
+    background_block,
+    fold_private_mirror,
+    init_private_memory,
+    sync_private_mirror,
+)
 from tools.mcp import MCP_TIMEOUT, TOOL_SEARCH_KNOWLEDGE_BASE, get_mcp_tool_by_name
 from orchestration.prompts.education import EDUCATION_PROMPT, KB_GROUP_ANALYSIS_PROMPT
+
+_SLOT = "education_memory"
+_SUMMARY_TITLE = "此前科普服务记录摘要"
 
 # 本地 RAG 检索器懒实例化（e2e 发现存量缺陷修复：原实现直接以类调用
 # retriever.retrieve(...)，未实例化导致降级路径首次执行即 TypeError）
@@ -82,15 +93,16 @@ def _kb_group_arg_name(tool) -> str | None:
     return None
 
 
-async def _analyze_kb_group(state: ConsultState) -> str | None:
+async def _analyze_kb_group(mem: dict) -> str | None:
     """
     大模型分析用户请求,得到 search_knowledge_base 的知识库分组(docGroup)。
     不确定/跨分组返回 None,分析异常也返回 None(检索时不过滤分组、全分组召回),不阻塞主流程。
+    （S3：输入切私有视图——镜像，不含他 Agent 回复）
     """
     try:
         plan = await model.with_structured_output(KBSearchPlan).ainvoke([
             SystemMessage(content=KB_GROUP_ANALYSIS_PROMPT),
-            *state["messages"],
+            *(mem.get("messages") or []),
         ])
     except (Exception, asyncio.CancelledError):
         logger.info("警告：知识库分组分析失败,检索时不过滤分组")
@@ -163,12 +175,16 @@ HANDOFF_NEED_ATTENTION_SUFFIX = (
 )
 
 
-def _handoff_to_symptom(msg: str) -> Command:
-    """科普无法满足时的统一转接出口: 引导语回 supervisor, 由硬路由转症状采集->分诊链路。"""
+def _handoff_to_symptom(mem: dict, msg: str) -> Command:
+    """科普无法满足时的统一转接出口: 引导语回 supervisor, 由硬路由转症状采集->分诊链路。
+    （S3：handoff 回复同为本 Agent 产出，双写入镜）"""
+    ai = AIMessage(content=msg)
+    append_to_mirror(mem, ai)
     return Command(
         goto="supervisor",
         update={
-            "messages": [AIMessage(content=msg)],
+            "messages": [ai],
+            "education_memory": mem,
             "active_agent": None,
             "pending_symptom_collect": True,
         },
@@ -186,16 +202,20 @@ def format_education_reply(r: EducationResult) -> str:
 
 
 async def education_agent_node(state: ConsultState) -> Command:
-    query = state["messages"][-1].content
+    query = state["messages"][-1].content  # 检索 query 行为不变（仍取主信箱最后一条用户消息）
+
+    # 私有记忆四件套：init → sync → fold（S3）
+    mem = sync_private_mirror(init_private_memory(state, _SLOT), state)
+    await fold_private_mirror(mem, model, EDUCATION_FOLD_PROMPT, "education")
 
     # 越界(正则前置): 不检索不生成, 直接转症状采集->分诊链路
     if check_out_of_scope(query):
-        return _handoff_to_symptom(HANDOFF_OOS_MSG)
+        return _handoff_to_symptom(mem, HANDOFF_OOS_MSG)
 
     # 检索通道: MCP 权威知识库(search_knowledge_base,可选)优先,不可用时降级本地 RAG 混合检索。
     # 仅健康科普问题会走到这里(越界请求已被上方正则前置拦截),符合工具"仅用于健康科普助手场景"的边界。
     # 分组过滤: 先由大模型分析用户请求所属健康分组作为 docGroup,不确定时不传分组检索全部。
-    doc_group = await _analyze_kb_group(state)
+    doc_group = await _analyze_kb_group(mem)
     context = await _search_kb_via_mcp(query, doc_group=doc_group)
     if context:
         logger.info(f"✅ education 检索命中 MCP search_knowledge_base(分组: {doc_group or '全部'})")
@@ -205,24 +225,36 @@ async def education_agent_node(state: ConsultState) -> Command:
         if not docs:
             # 检索资料未覆盖: 不让 LLM 凭空生成, 转症状采集->分诊链路
             logger.info("ℹ️ education 检索未覆盖该问题, 转症状采集->分诊链路")
-            return _handoff_to_symptom(HANDOFF_NO_COVER_MSG)
+            return _handoff_to_symptom(mem, HANDOFF_NO_COVER_MSG)
         context = format_retrieved_context(docs)
 
+    # 生成输入（S3 私有视图）：主 prompt + 检索资料段 + 私有摘要背景 + 镜像（不含他 Agent 回复）
     result = await model.with_structured_output(EducationResult).ainvoke([
-        SystemMessage(content=EDUCATION_PROMPT),
-        SystemMessage(content=f"检索资料：\n{context}"),
-        *state["messages"],
+        SystemMessage(
+            content=EDUCATION_PROMPT
+            + f"\n\n检索资料：\n{context}"
+            + background_block(mem.get("summary"), _SUMMARY_TITLE)
+        ),
+        *(mem.get("messages") or []),
     ])
 
     # 越界(LLM 第二层,防正则漏网): 同样转症状采集->分诊链路
     if result.out_of_scope:
-        return _handoff_to_symptom(HANDOFF_OOS_MSG)
+        return _handoff_to_symptom(mem, HANDOFF_OOS_MSG)
 
     # 涉及个人情况: 先给出科普回答, 再转症状采集->分诊链路
     if result.needs_medical_attention:
-        return _handoff_to_symptom(format_education_reply(result) + HANDOFF_NEED_ATTENTION_SUFFIX)
+        return _handoff_to_symptom(
+            mem, format_education_reply(result) + HANDOFF_NEED_ATTENTION_SUFFIX
+        )
 
+    ai = AIMessage(content=format_education_reply(result))
+    append_to_mirror(mem, ai)
     return Command(
         goto="supervisor",
-        update={"messages": [AIMessage(content=format_education_reply(result))], "active_agent": None},
+        update={
+            "messages": [ai],
+            "education_memory": mem,
+            "active_agent": None,
+        },
     )
