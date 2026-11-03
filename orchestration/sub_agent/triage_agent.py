@@ -2,23 +2,41 @@ from langchain_core.messages import SystemMessage, AIMessage
 from langgraph.types import Command
 from orchestration.struct.consult_state import ConsultState
 from orchestration.struct.schemas import TriageResult
+from orchestration.struct.memory import (
+    TRIAGE_FOLD_PROMPT,
+    append_to_mirror,
+    background_block,
+    fold_private_mirror,
+    init_private_memory,
+    sync_private_mirror,
+)
 from orchestration.model_provider import get_orch_model as _get_model
 from orchestration.prompts.triage import TRIAGE_PROMPT
 
 model = _get_model()
 
+_SLOT = "triage_memory"
+_SUMMARY_TITLE = "此前分诊记录摘要"
+
 
 async def triage_agent_node(state: ConsultState) -> Command:
-    """分诊 Agent：评估紧急程度 + 推荐科室。"""
+    """分诊 Agent：评估紧急程度 + 推荐科室。（S3：私有记忆接入，消费私有视图）"""
     last_user_msg = state["messages"][-1].content
-    
+
+    # 私有记忆四件套：init → sync → fold
+    mem = sync_private_mirror(init_private_memory(state, _SLOT), state)
+    await fold_private_mirror(mem, model, TRIAGE_FOLD_PROMPT, "triage")
+
     # 前置校验
     forced_level = pre_triage_check(last_user_msg)
     if forced_level == "P0":
+        ai = AIMessage(content="⚠️ 危及生命，需立即急救！！！")
+        append_to_mirror(mem, ai)
         return Command(
             goto="emergency_response",
             update={
-                "messages": [AIMessage(content="⚠️ 危及生命，需立即急救！！！")],
+                "messages": [ai],
+                "triage_memory": mem,
                 "need_emergency": True,
                 "active_agent": None,
             },
@@ -28,33 +46,43 @@ async def triage_agent_node(state: ConsultState) -> Command:
     extra_context = ""
     if state.get("symptom_summary"):
         extra_context = f"\n\n【已采集的症状信息】\n{state['symptom_summary']}"
-    
+
+    # 私有视图：主 prompt + symptom_summary 段 + 私有摘要背景 + 镜像（不含他 Agent 回复）
     result = await model.with_structured_output(TriageResult).ainvoke([
-        SystemMessage(content=TRIAGE_PROMPT + extra_context),
-        *state["messages"],
+        SystemMessage(
+            content=TRIAGE_PROMPT + extra_context
+            + background_block(mem.get("summary"), _SUMMARY_TITLE)
+        ),
+        *(mem.get("messages") or []),
     ])
 
     # 规则层与 LLM 结果取更紧急的
     if forced_level == "P1" and result.urgency in ("P2", "P3"):
         result.urgency = "P1"
         result.reasoning += "（规则层升级：检测到高风险关键词）"
-    
+
     # P0 强制走紧急通道，不再返回 Supervisor 做常规处理
     if result.urgency == "P0":
+        ai = AIMessage(content=format_triage_reply(result))
+        append_to_mirror(mem, ai)
         return Command(
             goto="emergency_response",
             update={
-                "messages": [AIMessage(content=format_triage_reply(result))],
+                "messages": [ai],
+                "triage_memory": mem,
                 "need_emergency": True,
                 "active_agent": None,
             },
         )
-    
+
     # P1-P3 正常返回 Supervisor
+    ai = AIMessage(content=format_triage_reply(result))
+    append_to_mirror(mem, ai)
     return Command(
         goto="supervisor",
         update={
-            "messages": [AIMessage(content=format_triage_reply(result))],
+            "messages": [ai],
+            "triage_memory": mem,
             "active_agent": None,
         },
     )
