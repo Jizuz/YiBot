@@ -213,6 +213,23 @@ class ProviderRegistry:
         except _REDIS_ERRORS:
             self._log_degraded()
 
+    async def mark_unhealthy(self, name: str) -> None:
+        """探活失败剔除：复用熔断打开态（不进链；冷却期满仍可探测恢复）。"""
+        ttl = self.cooldown * 2
+        self._local_opened_at[name] = time.time()
+        try:
+            await self._redis.hset(
+                _state_key(name),
+                mapping={"state": OPEN, "opened_at": str(time.time())},
+            )
+            await self._redis.expire(_state_key(name), ttl)
+            logger.warning(
+                "LLM 候选 %s 探活失败，剔除出服务链", name,
+                extra={"event": "llm_provider_unhealthy", "provider": name},
+            )
+        except _REDIS_ERRORS:
+            self._log_degraded()
+
     # ---------- 链推导 ----------
 
     async def healthy_chain_names(self):
