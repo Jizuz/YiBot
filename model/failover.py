@@ -117,6 +117,11 @@ class ProviderRegistry:
         """测试注入候选实例。"""
         self._models[name] = instance
 
+    @property
+    def first_name(self) -> str:
+        """配置序首位候选名（代理属性解析阶段的当前主锚点）。"""
+        return self._names[0]
+
     # ---------- 内部：状态推导 ----------
 
     def _derive(self, state, opened_at, now: float) -> str:
