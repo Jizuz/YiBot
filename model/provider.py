@@ -24,3 +24,24 @@ def chat_model(callbacks: list | None = None) -> ChatOpenAI:
         max_retries=settings.LLM_MAX_RETRIES,
         callbacks=callbacks if callbacks is not None else [_TOKEN_METER],
     )
+
+
+def build_candidate_model(
+    cfg, callbacks: list | None = None
+) -> ChatOpenAI:
+    """按候选配置构造模型实例（llm-failover T2）。
+
+    CR 红线：每个候选实例必须默认挂 TokenMeter——计量随切换自动跟随。
+    """
+    from config.settings import get_settings as _gs
+
+    settings = _gs()
+    return ChatOpenAI(
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        temperature=settings.LLM_TEMPERATURE,
+        timeout=cfg.timeout,
+        max_retries=settings.LLM_MAX_RETRIES,
+        callbacks=callbacks if callbacks is not None else [_TOKEN_METER],
+    )

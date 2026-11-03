@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     # 编排递归上限（防异常场景失控循环，design: production-hardening）
     ORCH_RECURSION_LIMIT: int = 25
 
+    # ---- LLM 容灾（llm-failover，design: 选型#4）----
+    LLM_PROVIDERS: str = ""          # 候选链 JSON 数组（未配置回退 GLM_* 单候选）
+    LLM_FAILOVER_ENABLED: bool = True  # 总开关：false=观察模式（仅记 would_failover）
+    LLM_CIRCUIT_FAIL_THRESHOLD: int = 3
+    LLM_CIRCUIT_COOLDOWN: int = 300  # 秒
+
     # ---- 鉴权（P1：使用点校验非空）----
     JWT_SECRET: str = "d7a69e292da2e30a0b1685256ee64ebd7e4a2cccf7969dceef5e8050a6e19393"
     JWT_REFRESH_SECRET: str = "180ec73409e5b3f5ac1ba28d51e3198bbd756a1b3aadba2033b5a3e58d489913"
