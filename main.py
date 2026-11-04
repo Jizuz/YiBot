@@ -8,12 +8,15 @@ from api.chat import router as ChatRouter
 from api.user import router as UserRouter
 from api.rag import router as RagRouter
 from api.routes.auth import router as AuthRouter
+from api.routes.llm_status import router as LlmStatusRouter
 from api.responses import TraceIdMiddleware, register_exception_handlers
 
 from core.logging import setup_logging
 from data.redis_client import close_redis, init_redis
 from data.mysql.conn import create_checkpointer
 from model.callbacks.token_meter import start_meter_worker, stop_meter_worker
+from model.failover import get_registry
+from model.probe import probe_all, start_probe_worker, stop_probe_worker
 from tools.mcp_gateway.gateway import mcp_gateway
 
 app_state = {}
@@ -28,11 +31,16 @@ async def lifespan(app: FastAPI):
     app.state.redis = init_redis()
     # 计量常驻 worker：消费同步回调线程入队的 token 记录（跨 loop 安全）
     start_meter_worker()
+    # LLM 容灾：启动探活（候选准入）+ 后台半开探测协程
+    llm_registry = get_registry()
+    await probe_all(llm_registry)
+    start_probe_worker(llm_registry)
     # MCP 网关: 订阅 Nacos 实例变化(熔断/LB) + 预热工具收敛缓存(失败不阻塞启动)
     await mcp_gateway.start()
     yield
     await mcp_gateway.stop()
     stop_meter_worker()
+    stop_probe_worker()
     close_redis()
     pool.close()
     await pool.wait_closed()
@@ -64,6 +72,7 @@ app.include_router(ChatRouter)
 app.include_router(UserRouter)
 app.include_router(RagRouter)
 app.include_router(AuthRouter)
+app.include_router(LlmStatusRouter)
 
 @app.get("/")
 async def root():
