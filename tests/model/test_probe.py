@@ -107,6 +107,22 @@ def test_probe_all_admits_healthy_and_excludes_broken(redis):
     assert asyncio.run(_state()) == OPEN  # 剔除=熔断打开（复用状态机）
 
 
+def test_probe_all_recovers_open_candidate(redis):
+    """探活成功且当前 open 的候选：回写 closed（恢复回切，e2e 演练发现缺口）。"""
+    from model import probe as probe_mod
+
+    reg = _registry(redis, names=("a",), cooldown=300)
+    reg.inject_model("a", HealthyModel())
+
+    async def _run():
+        await reg.report_failure("a", "switchable")  # 熔断
+        await probe_mod.probe_all(reg)                 # 探活成功 → 应恢复
+        return await reg._state_of("a"), await reg.current_name()
+
+    state, current = asyncio.run(_run())
+    assert state == "closed" and current == "a"
+
+
 def test_probe_all_logs_unhealthy_event(redis, caplog):
     import logging
 

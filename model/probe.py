@@ -47,12 +47,17 @@ async def _probe_one(registry, name: str) -> bool:
 
 
 async def probe_all(registry) -> None:
-    """启动探活：失败候选剔除出链（mark_unhealthy=熔断打开语义）。"""
+    """启动探活：失败候选剔除出链（mark_unhealthy=熔断打开语义）；
+    探活成功且当前处于 open/half_open 的候选回写 closed（恢复回切——
+    e2e 演练发现的缺口：open 态持久于 Redis，探活成功必须主动恢复）。"""
     for cfg in registry._chain:  # noqa: SLF001 - 同包协作
         name = cfg.name
         ok = await _probe_one(registry, name)
+        state = await registry._state_of(name)  # noqa: SLF001
         if not ok:
             await registry.mark_unhealthy(name)
+        elif state in (OPEN, HALF_OPEN):
+            await registry.mark_closed(name)
 
 
 async def probe_due(registry) -> None:
