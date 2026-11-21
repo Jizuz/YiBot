@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     AUTH_ENABLED: bool = True
     # 过渡期 query user_id 兼容通道（前端切换验收 + 一个发布周期后置 False 下线）
     AUTH_LEGACY_QUERY_COMPAT: bool = True
+    # unify-gateway：信任网关注入的 X-User-Id 身份头（关闭=全量回退本地验签，紧急回退开关）
+    TRUST_GATEWAY_IDENTITY: bool = True
 
     # ---- LLM 配额（P2）----
     LLM_DAILY_TOKEN_QUOTA: int = 50000

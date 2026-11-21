@@ -50,22 +50,33 @@ class TokenMeterCallbackHandler(BaseCallbackHandler):
         return _pending_records
 
     async def drain_once(self) -> int:
-        """消费队列中全部待入账记录（单次，供 worker 循环与测试使用）。"""
+        """消费队列中全部待入账记录（单次，供 worker 循环与测试使用）。
+
+        unify-gateway：入账成功的记录按 uid 合并后触发控制面计量上报
+        （失败不阻断，见 core.metering_report）。
+        """
         count = 0
+        batch: dict[object, int] = {}
         while True:
             try:
                 uid, tokens = _pending_records.get_nowait()
             except queue.Empty:
-                return count
+                break
             try:
                 await quota.record(self._redis_client(), uid, tokens)
                 count += 1
+                batch[uid] = batch.get(uid, 0) + tokens
             except Exception as exc:  # noqa: BLE001 - 计量失败不影响主流程
                 logger.error(
                     "token meter record failed: %s",
                     exc,
                     extra={"event": "quota_record_fail", "uid": str(uid)},
                 )
+        for uid, tokens in batch.items():
+            from core.metering_report import report_usage
+
+            await report_usage(uid, tokens)
+        return count
 
     def on_llm_end(self, response: LLMResult, **kwargs) -> None:
         usage = (getattr(response, "llm_output", None) or {}).get("token_usage")

@@ -58,12 +58,53 @@ async def get_current_user(
             return _legacy_identity(legacy_uid, "auth_disabled")
         raise BizError(BIZ_CODE.UNAUTHORIZED, "未登录")
 
+    redis = getattr(request.app.state, "redis", None) or get_redis()
+
+    # ---- unify-gateway：网关来源身份（X-User-Id 由网关剥离外部伪造后注入）----
+    gateway_uid = request.headers.get("X-User-Id") if settings.TRUST_GATEWAY_IDENTITY else None
+    if gateway_uid:
+        adopted_uid = normalize_uid(gateway_uid)
+        # 复核一：透传令牌本地验签 + jti 黑名单（网关无状态验签无吊销，即时性由本层守住）
+        if credentials is not None:
+            try:
+                payload = await verify_access(credentials.credentials, redis)
+            except SecurityError as exc:
+                raise BizError(exc.code, exc.message) from exc
+            token_uid = normalize_uid(payload.get("uid"))
+            if token_uid != adopted_uid:
+                # 一致性防御：网关头与令牌身份不一致（异常链路/攻击特征）→ 拒绝
+                logger.warning(
+                    "gateway identity mismatch: header=%s token=%s",
+                    adopted_uid, token_uid,
+                    extra={"event": "gateway_identity_mismatch"},
+                )
+                raise BizError(BIZ_CODE.TOKEN_INVALID, "令牌无效")
+            token_payload = payload
+        else:
+            # 头在 + 无令牌：无法执行吊销复核（无 jti），告警后按网关身份放行
+            logger.warning(
+                "gateway identity without token: uid=%s（无令牌可复核吊销状态）",
+                adopted_uid,
+                extra={"event": "gateway_identity_no_token"},
+            )
+            token_payload = {}
+        # 复核二：DB 禁用（30min 窗口内封号即时生效）
+        user = user_repository.query_user(db, adopted_uid) \
+            if isinstance(adopted_uid, int) else None
+        if user is not None and user.disabled:
+            raise BizError(BIZ_CODE.TOKEN_INVALID, "令牌无效")
+        return {
+            "uid": adopted_uid,
+            "mobile": token_payload.get("mobile"),
+            "role": token_payload.get("role", "user"),
+            "compat": False,
+        }
+
     if credentials is None:
         if settings.AUTH_LEGACY_QUERY_COMPAT and legacy_uid:
             return _legacy_identity(legacy_uid, "no_token")
         raise BizError(BIZ_CODE.UNAUTHORIZED, "未登录")
 
-    redis = getattr(request.app.state, "redis", None) or get_redis()
     try:
         payload = await verify_access(credentials.credentials, redis)
     except SecurityError as exc:

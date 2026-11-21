@@ -1,7 +1,6 @@
 # 创建FastAPI应用实例
 from fastapi import FastAPI
 from fastapi.concurrency import asynccontextmanager
-from fastapi.middleware.cors import CORSMiddleware
 
 from orchestration.supervisor import build_graph
 from api.chat import router as ChatRouter
@@ -9,7 +8,9 @@ from api.user import router as UserRouter
 from api.rag import router as RagRouter
 from api.routes.auth import router as AuthRouter
 from api.routes.llm_status import router as LlmStatusRouter
+from api.openai_compat import router as OpenAICompatRouter
 from api.responses import TraceIdMiddleware, register_exception_handlers
+from api.middleware_gateway_context import GatewayContextMiddleware
 
 from core.logging import setup_logging
 from data.redis_client import close_redis, init_redis
@@ -58,13 +59,8 @@ app = FastAPI(
 )
 
 app.add_middleware(TraceIdMiddleware)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"], # 允许所有来源（P2 网关上线后收敛至网关统一 CORS）
-    allow_credentials=True, # 允许携带身份凭证（如 Cookies）
-    allow_methods=["*"], # 允许所有 HTTP 方法
-    allow_headers=["*"], # 允许所有请求头
-)
+app.add_middleware(GatewayContextMiddleware)
+# CORS 已收敛至统一网关（DubheHub APISIX）——unify-gateway 删除清单第 3 项
 
 register_exception_handlers(app)
 
@@ -73,6 +69,7 @@ app.include_router(UserRouter)
 app.include_router(RagRouter)
 app.include_router(AuthRouter)
 app.include_router(LlmStatusRouter)
+app.include_router(OpenAICompatRouter)
 
 @app.get("/")
 async def root():

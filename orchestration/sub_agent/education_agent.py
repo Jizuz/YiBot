@@ -97,7 +97,6 @@ async def _analyze_kb_group(mem: dict) -> str | None:
     """
     大模型分析用户请求,得到 search_knowledge_base 的知识库分组(docGroup)。
     不确定/跨分组返回 None,分析异常也返回 None(检索时不过滤分组、全分组召回),不阻塞主流程。
-    （S3：输入切私有视图——镜像，不含他 Agent 回复）
     """
     try:
         plan = await model.with_structured_output(KBSearchPlan).ainvoke([

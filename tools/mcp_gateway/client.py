@@ -13,7 +13,7 @@ from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel
 
-from tools.mcp_gateway.config import MCP_SSE_PATH, MCP_TIMEOUT
+from tools.mcp_gateway.config import MCP_TIMEOUT
 
 logger = logging.getLogger("yibot.mcp.client")
 
@@ -38,8 +38,8 @@ _patch_call_tool_result_for_springai()
 
 
 def build_sse_url(ip: str, port: int | str, sse_path: str | None = None) -> str:
-    """拼出 MCP Server 的 SSE 端点地址，如 http://127.0.0.1:8090/mcp。"""
-    path = (sse_path or MCP_SSE_PATH).strip()
+    """拼出 MCP Server 的 SSE 端点地址，如 http://127.0.0.1:8090/mcp（默认 /mcp）。"""
+    path = (sse_path or "/mcp").strip()
     if not path.startswith("/"):
         path = "/" + path
     return f"http://{ip}:{port}{path}"
@@ -124,16 +124,17 @@ class SseMcpClient:
         self._stack: AsyncExitStack | None = None
 
     async def connect(self) -> "SseMcpClient":
-        """建立 MCP 连接并完成 initialize 握手；不传 url 时经网关负载均衡选择实例。"""
+        """建立 MCP 连接并完成 initialize 握手（直连调试用途，必须显式传 url）。"""
         if self.session is not None:
             return self
 
-        if self.sse_url:
-            url = self.sse_url
-        else:
-            from tools.mcp_gateway.gateway import mcp_gateway  # 函数级导入避免循环依赖
-            inst = await mcp_gateway.pick_instance()
-            url = build_sse_url(inst.ip, inst.port)
+        if not self.sse_url:
+            # unify-gateway：实例选择已下沉网关（APISIX discovery），
+            # 本客户端仅作标准 MCP 直连调试工具使用
+            raise ValueError(
+                "SseMcpClient 为直连调试工具，必须显式传入 sse_url"
+                "（生产调用请经 mcp_gateway 统一网关通道）")
+        url = self.sse_url
 
         try:
             self._stack, self.session = await _connect_session(url, headers=self.headers)

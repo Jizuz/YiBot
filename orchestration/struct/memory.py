@@ -64,8 +64,7 @@ def background_block(summary: str | None, title: str = "会话背景摘要（此
     return f"\n\n## {title}\n{summary}" if summary else ""
 
 
-# ==================== 子 Agent 私有记忆四件套（S3，spec: agent-private-memory） ====================
-# 自 rights_agent 同构上提（等价语义），四函数为全子 Agent 私有记忆的唯一实现来源。
+# ==================== 子 Agent 私有记忆四件套 ====================
 
 import logging  # noqa: E402
 

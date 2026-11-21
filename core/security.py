@@ -26,6 +26,22 @@ TOKEN_TYPE_REFRESH = "refresh"
 _BCRYPT_ROUNDS = 12
 
 
+def build_user_scopes(uid, role: str = "user") -> list[str]:
+    """统一网关身份契约（unify-gateway / spec: gateway-identity）。
+
+    登录时按用户身份生成网关 scopes：权益类资源绑定用户自身
+    （rights:{uid}:read/write），其余为只读通配——OBO 委托调用下
+    用户只能读写自己的权益数据（行级数据权限前提）。
+    """
+    return [
+        "weather:*:read",
+        f"rights:{uid}:read",
+        f"rights:{uid}:write",
+        "store:*:read",
+        "kb:*:read",
+    ]
+
+
 class SecurityError(Exception):
     """令牌校验失败（code 对应统一业务码段）。"""
 
@@ -114,6 +130,7 @@ def issue_access_only(uid: int | str, mobile: str, role: str) -> str:
         TOKEN_TYPE_ACCESS, access_secret,
         settings.JWT_ACCESS_TTL_MIN * 60,
         uid=uid, mobile=mobile, role=role,
+        sub=str(uid), scopes=build_user_scopes(uid, role),
     )
     return token
 
@@ -135,6 +152,7 @@ async def issue_token_pair(
     access_token, _, _ = _issue(
         TOKEN_TYPE_ACCESS, access_secret, access_ttl,
         uid=uid, mobile=mobile, role=role,
+        sub=str(uid), scopes=build_user_scopes(uid, role),
     )
     refresh_token, refresh_jti, refresh_exp = _issue(
         TOKEN_TYPE_REFRESH, refresh_secret, refresh_ttl, uid=uid,
