@@ -33,9 +33,10 @@ class Settings(BaseSettings):
     LLM_CIRCUIT_FAIL_THRESHOLD: int = 3
     LLM_CIRCUIT_COOLDOWN: int = 300  # 秒
 
-    # ---- 鉴权（P1：使用点校验非空）----
-    JWT_SECRET: str = "d7a69e292da2e30a0b1685256ee64ebd7e4a2cccf7969dceef5e8050a6e19393"
-    JWT_REFRESH_SECRET: str = "180ec73409e5b3f5ac1ba28d51e3198bbd756a1b3aadba2033b5a3e58d489913"
+    # ---- 鉴权（P1：使用点校验非空；unify-gateway 起密钥仅经 .env/环境变量注入，
+    #      禁止代码内默认值——JWT_SECRET 须为网关根密钥 K 三处同源）----
+    JWT_SECRET: str = ""
+    JWT_REFRESH_SECRET: str = ""
     JWT_ACCESS_TTL_MIN: int = 30
     JWT_REFRESH_TTL_DAYS: int = 7
     AUTH_ENABLED: bool = True

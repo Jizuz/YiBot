@@ -69,8 +69,11 @@ def test_sensitive_fields_masked_in_message(caplog):
     with caplog.at_level(logging.INFO, logger="yibot.mask"):
         logger.info("login password=SuperSecret123 ok")
         logger.info("token=eyJhbGciOi.very.long.value refreshed")
-    messages = [r.getMessage() for r in caplog.records]
-    assert "SuperSecret123" not in " ".join(messages)
-    assert "eyJhbGciOi" not in " ".join(messages)
-    assert "password=***" in messages[0]
-    assert "token=***" in messages[1]
+    # 脱敏在 JsonFormatter.format 的最终文本执行（unify-gateway：工厂不再改写 msg，
+    # 避免带 %-args 模板被 sub 破坏导致格式化 TypeError）
+    formatter = JsonFormatter()
+    rendered = [formatter.format(r) for r in caplog.records]
+    assert "SuperSecret123" not in " ".join(rendered)
+    assert "eyJhbGciOi" not in " ".join(rendered)
+    assert "password=***" in rendered[0]
+    assert "token=***" in rendered[1]

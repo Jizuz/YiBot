@@ -11,6 +11,7 @@ from api.routes.llm_status import router as LlmStatusRouter
 from api.openai_compat import router as OpenAICompatRouter
 from api.responses import TraceIdMiddleware, register_exception_handlers
 from api.middleware_gateway_context import GatewayContextMiddleware
+from api.middleware_access_log import ApiAccessLogMiddleware
 
 from core.logging import setup_logging
 from data.redis_client import close_redis, init_redis
@@ -58,6 +59,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# 中间件栈（外→内）：GatewayContext(OBO捕获) → TraceId(生成trace_id) → AccessLog(入口日志,带trace_id)
+# 注意：add 顺序与执行顺序相反——AccessLog 最先 add 即最内层
+app.add_middleware(ApiAccessLogMiddleware)
 app.add_middleware(TraceIdMiddleware)
 app.add_middleware(GatewayContextMiddleware)
 # CORS 已收敛至统一网关（DubheHub APISIX）——unify-gateway 删除清单第 3 项

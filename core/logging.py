@@ -73,7 +73,8 @@ class JsonFormatter(logging.Formatter):
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            # 脱敏在最终格式化文本上执行（含 %-args 展开后的完整内容）
+            "message": mask_sensitive(record.getMessage()),
         }
         for attr in ("trace_id", "uid", "event"):
             value = getattr(record, attr, None)
@@ -92,8 +93,9 @@ def _record_factory(*args, **kwargs) -> logging.LogRecord:
     trace_id = _trace_id_var.get()
     if trace_id is not None:
         record.trace_id = trace_id  # noqa: SLF001
-    if isinstance(record.msg, str):
-        record.msg = mask_sensitive(record.msg)
+    # 注意：脱敏不在此处改写 record.msg——带 %-args 的模板被 sub 改写会破坏
+    # 后续格式化（%s 被 sub 吞掉/args 残留 → TypeError）。脱敏统一在
+    # JsonFormatter.format 对 getMessage() 的最终文本执行（唯一出口，语义等价）。
     return record
 
 
