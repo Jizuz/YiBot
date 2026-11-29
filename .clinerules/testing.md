@@ -1,5 +1,13 @@
 # 测试规范
 
+## Python 脚本执行
+1. 运行任意 Python 脚本、单元测试、示例代码时，**必须带上 -B 参数**
+   - 正确：`python3 -B xxx.py`、`python -B -m pytest`
+   - 禁止直接使用 `python xxx.py` / `python3 xxx.py`，不能省略 `-B`
+2. 等价备选：如需使用环境变量形式，可前置 `PYTHONDONTWRITEBYTECODE=1`
+   ```bash
+   PYTHONDONTWRITEBYTECODE=1 python3 xxx.py
+
 ## TDD 工作流（执行 OpenSpec 变更时强制）
 
 在执行 `/opsx-apply` 时，必须严格遵循以下顺序：

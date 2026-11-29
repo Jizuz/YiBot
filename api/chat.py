@@ -155,6 +155,8 @@ async def common_ask_agent(
         "reply": reply,
         "need_emergency": result.get("need_emergency", False),
         "active_agent": result.get("active_agent"),
+        # multi-intent：剩余意图观测（前端可消费；空列表表示本轮全部消化完）
+        "pending_intents": [i.get("kind") for i in (result.get("intent_queue") or [])],
     }
 
 

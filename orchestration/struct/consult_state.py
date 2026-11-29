@@ -22,3 +22,7 @@ class ConsultState(TypedDict):
     symptom_memory: dict | None      # symptom_agent 私有记忆（症状细节与采集进度折叠）
     education_memory: dict | None    # education_agent 私有记忆（已推荐主题与偏好折叠）
     triage_memory: dict | None       # triage_agent 私有记忆（历史分诊结论折叠）
+    # ---- 多意图队列（multi-intent-orchestration）----
+    intent_queue: list[dict]        # 待消化意图队列 [{kind, text, priority}]，仅 supervisor 读写（整队替换语义）
+    intent_total: int               # 本轮输入拆解出的意图总数（观测/聚合用）
+    current_intent: dict | None     # 队首意图（出队时传递给执行域，tool_agent 消费后清空）

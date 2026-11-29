@@ -7,6 +7,23 @@ class SupervisorDecision(BaseModel):
     reason: str = Field(description="路由理由，用于日志和调试")
 
 
+# ==================== 多意图拆解（multi-intent-orchestration）====================
+
+class IntentItem(BaseModel):
+    """单个意图：kind 为白名单枚举（other=域外意图，仲裁层剔除防注入）。"""
+    kind: Literal["symptom", "education", "rights", "triage", "chat",
+                  "weather", "other"] = Field(description="意图类型")
+    text: str = Field(description="意图对应的原文片段")
+    priority: int = Field(ge=1, le=9, description="语义优先级：1-3 高 4-6 中 7-9 低")
+
+
+class MultiIntentDecision(BaseModel):
+    """多意图拆解决策（multi-intent-orchestration）。"""
+    intents: list[IntentItem] = Field(min_length=1, description="本轮输入拆解出的意图清单")
+    emergency: bool = Field(default=False, description="是否含红旗/急症信号（P0）")
+    reason: str = Field(description="拆解理由，用于日志")
+
+
 class CollectionStatus(BaseModel):
     """症状采集进度判断结果。"""
     

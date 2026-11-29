@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     AUTH_LEGACY_QUERY_COMPAT: bool = True
     # unify-gateway：信任网关注入的 X-User-Id 身份头（关闭=全量回退本地验签，紧急回退开关）
     TRUST_GATEWAY_IDENTITY: bool = True
+    # multi-intent-orchestration：多意图编排开关（false=回退原单选路由路径）
+    MULTI_INTENT_ENABLED: bool = True
 
     # ---- LLM 配额（P2）----
     LLM_DAILY_TOKEN_QUOTA: int = 50000
