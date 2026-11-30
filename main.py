@@ -5,7 +5,6 @@ from fastapi.concurrency import asynccontextmanager
 from orchestration.supervisor import build_graph
 from api.chat import router as ChatRouter
 from api.user import router as UserRouter
-from api.rag import router as RagRouter
 from api.routes.auth import router as AuthRouter
 from api.routes.llm_status import router as LlmStatusRouter
 from api.openai_compat import router as OpenAICompatRouter
@@ -70,7 +69,6 @@ register_exception_handlers(app)
 
 app.include_router(ChatRouter)
 app.include_router(UserRouter)
-app.include_router(RagRouter)
 app.include_router(AuthRouter)
 app.include_router(LlmStatusRouter)
 app.include_router(OpenAICompatRouter)

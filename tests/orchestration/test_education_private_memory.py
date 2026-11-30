@@ -118,24 +118,31 @@ def test_exit_out_of_scope_regex_writes_memory(_model):
 
 
 def test_exit_no_cover_handoff_writes_memory(_model, monkeypatch):
-    """MCP 未命中 + 本地 RAG 也空 → handoff 出口双写（handoff 回复入镜）。"""
+    """MCP 检索未命中 → handoff 出口双写（handoff 回复入镜）。
+
+    知识库检索仅走 MCP search_knowledge_base（HolaRAG 权威源）：
+    未命中 / 不可用一律转接采集->分诊链路，不降级本地检索、不编造。
+    """
     _model.structured_queue = [_plan()]
 
     async def _miss(query, doc_group=None):
         return None
 
-    class _EmptyRetriever:
-        def retrieve(self, query, k=5):
-            return []
-
     monkeypatch.setattr(education_agent, "_search_kb_via_mcp", _miss)
-    monkeypatch.setattr(education_agent, "_get_retriever", lambda: _EmptyRetriever())
 
     state = _state([_h("某个冷门健康问题", 1)])
     cmd = asyncio.run(education_agent.education_agent_node(state))
     assert cmd.update["pending_symptom_collect"] is True
     mem = cmd.update["education_memory"]
     assert mem["messages"][-1].id == cmd.update["messages"][0].id
+
+
+def test_local_rag_fallback_removed():
+    """本地 RAG 降级已删除：education_agent 不得再暴露本地检索器。"""
+    assert not hasattr(education_agent, "_get_retriever")
+    assert not hasattr(education_agent, "_retriever_instance")
+    assert not hasattr(education_agent, "HybridRetriever")
+    assert not hasattr(education_agent, "format_retrieved_context")
 
 
 def test_exit_needs_attention_handoff_writes_memory(_model, mcp_hit):

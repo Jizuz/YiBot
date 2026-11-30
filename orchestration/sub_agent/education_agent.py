@@ -8,8 +8,6 @@ from langgraph.types import Command
 from orchestration.struct.consult_state import ConsultState
 from orchestration.struct.schemas import EducationResult, KBSearchPlan
 from orchestration.model_provider import get_orch_model as _get_model
-from data.vectorstore.core.hybird import format_retrieved_context
-from data.vectorstore.core.hybird import HybridRetriever
 from orchestration.struct.memory import (
     EDUCATION_FOLD_PROMPT,
     append_to_mirror,
@@ -24,20 +22,6 @@ from orchestration.prompts.education import EDUCATION_PROMPT, KB_GROUP_ANALYSIS_
 _SLOT = "education_memory"
 _SUMMARY_TITLE = "此前科普服务记录摘要"
 
-# 本地 RAG 检索器懒实例化（e2e 发现存量缺陷修复：原实现直接以类调用
-# retriever.retrieve(...)，未实例化导致降级路径首次执行即 TypeError）
-_retriever_instance = None
-
-
-def _get_retriever():
-    global _retriever_instance
-    if _retriever_instance is None:
-        import os as _os
-
-        _retriever_instance = HybridRetriever(
-            chroma_path=_os.getenv("CHROMA_PERSIST_PATH", "./vector_db")
-        )
-    return _retriever_instance
 logger = logging.getLogger("orchestration.sub_agent.education_agent")
 
 model = _get_model()
@@ -116,9 +100,9 @@ async def _analyze_kb_group(mem: dict) -> str | None:
 
 async def _search_kb_via_mcp(query: str, doc_group: str | None = None) -> str | None:
     """
-    通过 MCP 可选工具 search_knowledge_base 检索权威科普片段,可附带 docGroup 分组过滤。
+    通过 MCP 工具 search_knowledge_base 检索权威科普片段(HolaRAG 知识库),可附带 docGroup 分组过滤。
     分组过滤后无命中时自动退回全分组重检一次(防分组过窄漏检);
-    工具未暴露 / 连接失败 / 调用超时一律返回 None,由调用方降级本地 RAG,不阻塞主流程。
+    工具未暴露 / 连接失败 / 调用超时一律返回 None,由调用方转接采集->分诊链路(不编造),不阻塞主流程。
     (CancelledError 为 BaseException,需显式捕获,同 rights_agent 的 _get_tools_safe)
     """
     try:
@@ -211,7 +195,7 @@ async def education_agent_node(state: ConsultState) -> Command:
     if check_out_of_scope(query):
         return _handoff_to_symptom(mem, HANDOFF_OOS_MSG)
 
-    # 检索通道: MCP 权威知识库(search_knowledge_base,可选)优先,不可用时降级本地 RAG 混合检索。
+    # 检索通道: 仅 MCP search_knowledge_base(经网关通道, HolaRAG 权威知识库; 知识库写入/管理由 HolaRAG 独立应用承担, 本服务无本地向量库)。
     # 仅健康科普问题会走到这里(越界请求已被上方正则前置拦截),符合工具"仅用于健康科普助手场景"的边界。
     # 分组过滤: 先由大模型分析用户请求所属健康分组作为 docGroup,不确定时不传分组检索全部。
     doc_group = await _analyze_kb_group(mem)
@@ -219,13 +203,9 @@ async def education_agent_node(state: ConsultState) -> Command:
     if context:
         logger.info(f"✅ education 检索命中 MCP search_knowledge_base(分组: {doc_group or '全部'})")
     else:
-        logger.info("ℹ️ education 使用本地 RAG 检索(MCP search_knowledge_base 不可用)")
-        docs = _get_retriever().retrieve(query, k=5)
-        if not docs:
-            # 检索资料未覆盖: 不让 LLM 凭空生成, 转症状采集->分诊链路
-            logger.info("ℹ️ education 检索未覆盖该问题, 转症状采集->分诊链路")
-            return _handoff_to_symptom(mem, HANDOFF_NO_COVER_MSG)
-        context = format_retrieved_context(docs)
+        # 检索未命中/知识库不可用: 不让 LLM 凭空生成, 转症状采集->分诊链路
+        logger.info("ℹ️ education 检索未命中(MCP search_knowledge_base), 转症状采集->分诊链路")
+        return _handoff_to_symptom(mem, HANDOFF_NO_COVER_MSG)
 
     # 生成输入（S3 私有视图）：主 prompt + 检索资料段 + 私有摘要背景 + 镜像（不含他 Agent 回复）
     result = await model.with_structured_output(EducationResult).ainvoke([
