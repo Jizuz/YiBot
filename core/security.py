@@ -26,20 +26,28 @@ TOKEN_TYPE_REFRESH = "refresh"
 _BCRYPT_ROUNDS = 12
 
 
-def build_user_scopes(uid, role: str = "user") -> list[str]:
+def build_user_scopes(uid, role: str = "user", kb_admin: bool = False) -> list[str]:
     """统一网关身份契约（unify-gateway / spec: gateway-identity）。
 
     登录时按用户身份生成网关 scopes：权益类资源绑定用户自身
     （rights:{uid}:read/write），其余为只读通配——OBO 委托调用下
     用户只能读写自己的权益数据（行级数据权限前提）。
+
+    知识库管理员额外携带 ``kb:*:write``：这是**功能授权**（允许管理知识库），
+    与**数据可见范围**（能管哪些业务域，由 RAG 引擎的授权映射推导）是两道闸门，
+    引擎侧按「scope 命中 ∧ 业务域 ∈ 可见范围」判定——放宽一个不放宽另一个，
+    读写权限不因管理员标记而合并到所有人。
     """
-    return [
+    scopes = [
         "weather:*:read",
         f"rights:{uid}:read",
         f"rights:{uid}:write",
         "store:*:read",
         "kb:*:read",
     ]
+    if kb_admin:
+        scopes.append("kb:*:write")
+    return scopes
 
 
 class SecurityError(Exception):
@@ -122,7 +130,9 @@ def _decode(token: str, expected_type: str) -> dict:
     return payload
 
 
-def issue_access_only(uid: int | str, mobile: str, role: str) -> str:
+def issue_access_only(
+    uid: int | str, mobile: str, role: str, kb_admin: bool = False
+) -> str:
     """仅签发 access（Redis 白名单写失败时的登录降级路径，不触碰 Redis）。"""
     access_secret, _ = _require_secrets()
     settings = get_settings()
@@ -130,7 +140,7 @@ def issue_access_only(uid: int | str, mobile: str, role: str) -> str:
         TOKEN_TYPE_ACCESS, access_secret,
         settings.JWT_ACCESS_TTL_MIN * 60,
         uid=uid, mobile=mobile, role=role,
-        sub=str(uid), scopes=build_user_scopes(uid, role),
+        sub=str(uid), scopes=build_user_scopes(uid, role, kb_admin),
     )
     return token
 
@@ -142,6 +152,7 @@ async def issue_token_pair(
     redis,
     access_ttl_min: int | None = None,
     refresh_ttl_days: int | None = None,
+    kb_admin: bool = False,
 ) -> dict:
     """签发双令牌并写入 refresh 白名单。"""
     access_secret, refresh_secret = _require_secrets()
@@ -152,7 +163,7 @@ async def issue_token_pair(
     access_token, _, _ = _issue(
         TOKEN_TYPE_ACCESS, access_secret, access_ttl,
         uid=uid, mobile=mobile, role=role,
-        sub=str(uid), scopes=build_user_scopes(uid, role),
+        sub=str(uid), scopes=build_user_scopes(uid, role, kb_admin),
     )
     refresh_token, refresh_jti, refresh_exp = _issue(
         TOKEN_TYPE_REFRESH, refresh_secret, refresh_ttl, uid=uid,
@@ -177,8 +188,21 @@ async def verify_access(token: str, redis) -> dict:
     return payload
 
 
+def decode_refresh_uid(refresh_token: str) -> int | str | None:
+    """从 refresh 令牌解出 uid（续期时据此取用户的最新授权标记）。
+
+    只做解签与类型校验，不碰 Redis 白名单——白名单的原子轮换仍由
+    ``rotate_refresh`` 负责，这里只是让调用方能先取到用户。
+    """
+    try:
+        payload = _decode(refresh_token, TOKEN_TYPE_REFRESH)
+    except SecurityError:
+        return None
+    return payload.get("uid")
+
+
 async def rotate_refresh(
-    refresh_token: str, redis, *, mobile: str, role: str
+    refresh_token: str, redis, *, mobile: str, role: str, kb_admin: bool = False
 ) -> dict:
     """校验 refresh 白名单并原子轮换（GETDEL：单次有效，并发仅一次成功）。"""
     payload = _decode(refresh_token, TOKEN_TYPE_REFRESH)
@@ -188,6 +212,7 @@ async def rotate_refresh(
     return await issue_token_pair(
         payload["uid"] if payload.get("uid") is not None else uid,
         mobile, role, redis,
+        kb_admin=kb_admin,
     )
 
 

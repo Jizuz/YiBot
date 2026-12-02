@@ -50,6 +50,26 @@ def test_build_user_scopes_template():
     ]
 
 
+def test_build_user_scopes_kb_admin_adds_write_scope():
+    """知识库管理员：追加知识库写授权 scope（管理面可达）。"""
+    scopes = security.build_user_scopes(10001002001, "user", kb_admin=True)
+    assert "kb:*:write" in scopes
+    assert "kb:*:read" in scopes, "只读 scope 保留"
+    assert set(scopes) - {"kb:*:write"} == {
+        "weather:*:read",
+        "rights:10001002001:read",
+        "rights:10001002001:write",
+        "store:*:read",
+        "kb:*:read",
+    }, "除写授权外，既有 scope 与非管理员完全一致"
+
+
+def test_build_user_scopes_non_admin_has_no_write_scope():
+    """非管理员：不得拿到知识库写授权（读写权限不得合并）。"""
+    scopes = security.build_user_scopes(10001002001, "user")
+    assert "kb:*:write" not in scopes
+
+
 def test_build_user_scopes_binds_uid():
     a = security.build_user_scopes(1, "user")
     b = security.build_user_scopes(2, "user")
@@ -58,6 +78,21 @@ def test_build_user_scopes_binds_uid():
 
 
 # ---------------- access claims 对齐 ----------------
+
+def test_kb_admin_access_token_carries_write_scope(redis_client):
+    """管理员签发的 access 令牌携带写 scope（网关会原样注入 X-User-Scopes）。"""
+    pair = _issue(redis_client, kb_admin=True)
+    payload = asyncio.run(
+        security.verify_access(pair["access_token"], redis_client))
+    assert "kb:*:write" in payload["scopes"]
+
+
+def test_non_admin_access_token_has_no_write_scope(redis_client):
+    pair = _issue(redis_client)
+    payload = asyncio.run(
+        security.verify_access(pair["access_token"], redis_client))
+    assert "kb:*:write" not in payload["scopes"]
+
 
 def test_access_token_carries_sub_and_scopes(redis_client):
     pair = _issue(redis_client)

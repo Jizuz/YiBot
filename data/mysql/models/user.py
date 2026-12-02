@@ -16,6 +16,7 @@ class User(Base):
     id_type = Column(Integer, default=0, comment="证件类型")
     id_number = Column(String(100), comment="证件号码")
     disabled = Column(Integer, comment="是否被禁用")
+    kb_admin = Column(Integer, default=0, comment="是否为知识库管理员（可管理知识库内容）")
     gmt_create = Column(DateTime, default=datetime.now, comment="创建时间")
     gmt_update = Column(DateTime, default=datetime.now, onupdate=datetime.now, comment="更新时间")
     is_delete = Column(Integer, default=0, comment="删除标记")

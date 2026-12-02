@@ -266,6 +266,7 @@ sequenceDiagram
 | 特性 | 实现 |
 |---|---|
 | 网关格式令牌签发 | access 含 `sub`/`scopes`（`build_user_scopes` 按用户生成 `rights:{uid}:read/write` 等），密钥 = 根密钥 K；登录响应结构不变（前端无感）；refresh 独立密钥不经网关 |
+| 知识库管理写授权 | **知识库管理员**（`user.kb_admin=1`）的 access 令牌额外含 `kb:*:write`——这是知识库管理面（编辑/软删/恢复/重建索引）的**功能授权**；**能管哪些业务域由 RAG 引擎的授权映射（可见范围）决定**，引擎按「scope 命中 ∧ 业务域 ∈ 可见范围」两道闸门判定。加列脚本：`scripts/migrate_kb_admin.py`（幂等）。<br>**收权时效**：scope 在令牌签发时固化，取消管理员标记不会立刻收回已签发令牌里的写 scope（access TTL 默认 30 分钟），续期时按当前标记重新签发 |
 | JWT 双令牌 | 双密钥分离 + Redis 原子轮换（GETDEL 单次有效）+ 登出吊销 + DB 禁用复核 |
 | OBO 行级数据权限 | 中间件捕获透传 Authorization 至 contextvar → MCP 调用自动携带 `X-On-Behalf-Of` → 网关按用户 scopes 判定 |
 | MCP 网关通道 | `method` = 工具名 JSON-RPC + 全错误码映射（403 scope →「当前用户无权」话术）；能力集市 TTL 缓存发现；本地参数校验 fail-fast 前置 |

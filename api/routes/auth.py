@@ -23,6 +23,21 @@ def _request_redis(request: Request):
     return getattr(request.app.state, "redis", None) or security.get_redis()
 
 
+def _kb_admin_of_refresh(db, refresh_token: str) -> bool:
+    """按 refresh 令牌里的 uid 取用户的知识库管理员标记。"""
+    uid = security.decode_refresh_uid(refresh_token)
+    if uid is None:
+        return False
+    from data.mysql import user_repository
+
+    try:
+        user = user_repository.query_user(db, uid)
+    except Exception:  # noqa: BLE001 - 取不到按非管理员处理（fail-safe）
+        logger.warning("kb_admin lookup failed: uid=%s", uid, exc_info=True)
+        return False
+    return bool(getattr(user, "kb_admin", 0)) if user else False
+
+
 def _user_info(user) -> dict:
     return {
         "uid": user.id,
@@ -54,7 +69,8 @@ async def login(body: LoginIn, request: Request, db=Depends(get_db)):
     redis = _request_redis(request)
     try:
         pair = await security.issue_token_pair(
-            user.id, user.mobile, "user", redis
+            user.id, user.mobile, "user", redis,
+            kb_admin=bool(getattr(user, "kb_admin", 0)),
         )
     except Exception as exc:  # noqa: BLE001 - Redis 抖动不阻断登录（design 降级）
         logger.warning(
@@ -62,7 +78,10 @@ async def login(body: LoginIn, request: Request, db=Depends(get_db)):
             exc,
             extra={"event": "login_degrade", "uid": user.id},
         )
-        token = security.issue_access_only(user.id, user.mobile, "user")
+        token = security.issue_access_only(
+            user.id, user.mobile, "user",
+            kb_admin=bool(getattr(user, "kb_admin", 0)),
+        )
         return ok({
             "access_token": token,
             "refresh_token": "",
@@ -79,12 +98,15 @@ async def login(body: LoginIn, request: Request, db=Depends(get_db)):
 
 
 @router.post("/token/refresh")
-async def refresh_token(body: RefreshIn, request: Request):
+async def refresh_token(body: RefreshIn, request: Request, db=Depends(get_db)):
     """续期：refresh 白名单原子轮换（单次有效）。"""
     redis = _request_redis(request)
+    # 知识库管理员标记按当前用户记录取：改标记后下次续期即生效，
+    # 不必等旧的 access 令牌过期（scope 在签发时固化）
+    kb_admin = _kb_admin_of_refresh(db, body.refresh_token)
     try:
         pair = await security.rotate_refresh(
-            body.refresh_token, redis, mobile="", role="user"
+            body.refresh_token, redis, mobile="", role="user", kb_admin=kb_admin
         )
     except SecurityError as exc:
         raise HTTPException(status_code=401, detail=exc.message) from exc

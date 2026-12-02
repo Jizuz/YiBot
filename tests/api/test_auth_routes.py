@@ -68,6 +68,77 @@ def _login(client, mobile="13811110001", password="Pw123456"):
     return client.post("/user/login", json={"mobile": mobile, "password": password})
 
 
+# ---------------- 知识库管理员：写授权 scope ----------------
+
+def _scopes_of(access_token: str) -> list[str]:
+    import jwt as pyjwt
+
+    payload = pyjwt.decode(
+        access_token,
+        "test-access-secret",
+        algorithms=["HS256"],
+        options={"verify_exp": False},
+    )
+    return payload["scopes"]
+
+
+def test_login_plain_user_has_no_kb_write_scope(client_fixture):
+    client, _, _ = client_fixture
+    body = _login(client).json()
+    assert "kb:*:write" not in _scopes_of(body["data"]["access_token"])
+    assert "kb:*:read" in _scopes_of(body["data"]["access_token"])
+
+
+def test_login_kb_admin_carries_kb_write_scope(client_fixture):
+    client, session_factory, _ = client_fixture
+    body = _login(client).json()
+    access_token = body["data"]["access_token"]
+    refresh_token = body["data"]["refresh_token"]
+    uid = body["data"]["user"]["uid"]
+
+    # 标记为知识库管理员后重新登录
+    db = session_factory()
+    try:
+        user = db.query(User).filter(User.id == uid).one()
+        user.kb_admin = 1
+        db.commit()
+    finally:
+        db.close()
+
+    body2 = _login(client).json()
+    assert "kb:*:write" in _scopes_of(body2["data"]["access_token"])
+
+    # 续期同样带出写 scope（否则 access 过期后管理员会掉权限）
+    resp = client.post("/user/token/refresh", json={"refresh_token": refresh_token})
+    assert resp.status_code == 200
+    assert "kb:*:write" in _scopes_of(resp.json()["data"]["access_token"])
+
+
+def test_revoking_admin_drops_write_scope_on_next_login(client_fixture):
+    """收回管理员标记后，下次登录不再拿到写 scope（scope 在签发时固化）。"""
+    client, session_factory, _ = client_fixture
+    body = _login(client).json()
+    uid = body["data"]["user"]["uid"]
+
+    db = session_factory()
+    try:
+        user = db.query(User).filter(User.id == uid).one()
+        user.kb_admin = 1
+        db.commit()
+    finally:
+        db.close()
+    assert "kb:*:write" in _scopes_of(_login(client).json()["data"]["access_token"])
+
+    db = session_factory()
+    try:
+        user = db.query(User).filter(User.id == uid).one()
+        user.kb_admin = 0
+        db.commit()
+    finally:
+        db.close()
+    assert "kb:*:write" not in _scopes_of(_login(client).json()["data"]["access_token"])
+
+
 # ---------------- 登录（登录即注册） ----------------
 
 def test_login_registers_new_user(client_fixture):
