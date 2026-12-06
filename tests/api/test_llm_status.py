@@ -3,6 +3,7 @@
 覆盖：鉴权（401）/ 统一响应结构 / snapshot 无密钥 / enabled 与 current。
 """
 
+from support import mint_access_token
 import asyncio
 
 import pytest
@@ -17,8 +18,8 @@ from api.deps.db import get_db
 from api.responses import TraceIdMiddleware, register_exception_handlers
 from api.routes import llm_status as llm_status_routes
 from core import security
+from data.mysql.models.session import Session
 from data.mysql.conn import Base
-from data.mysql.models.user import User
 from data.redis_client import close_redis, init_redis
 from model.failover import ProviderConfig, ProviderRegistry, reset_registry
 
@@ -34,8 +35,7 @@ def client_fixture(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    User.__table__.c.id.type = BigInteger().with_variant(Integer(), "sqlite")
-    Base.metadata.create_all(engine, tables=[User.__table__])
+    Base.metadata.create_all(engine, tables=[Session.__table__])
     session_factory = sessionmaker(bind=engine)
     redis = init_redis(fake=True)
 
@@ -85,7 +85,7 @@ def client_fixture(monkeypatch):
 
 
 def _auth_headers():
-    token = security.issue_access_only(1, "13800000001", "user")
+    token = mint_access_token(1, "13800000001", "user")
     return {"Authorization": f"Bearer {token}"}
 
 

@@ -1,17 +1,25 @@
-"""JWT 双令牌与密码哈希核心（T7，spec: access-auth / design: 接口契约）。
+"""令牌复核：RS256 公钥验签 + jti 黑名单（用户中心签发，YiBot 只验不签）。
 
-- access：HS256/JWT_SECRET，payload 含 uid/mobile/role/type/jti/exp/iat；
-- refresh：HS256/JWT_REFRESH_SECRET（双密钥分离，防令牌类型混用）；
-- refresh 白名单 `auth:refresh:{jti}`（GETDEL 原子轮换，单次有效）；
-- 登出吊销：access jti 入黑名单 `auth:deny:{jti}`（TTL=剩余有效期）；
-- bcrypt 随机盐哈希（passlib）。
+剥离后的职责边界（design D2 / D4 / D21）：
+
+- **签发归用户中心**——YiBot 不再持有任何签发密钥，私钥面收敛到用户中心；
+- **YiBot 只做复核**——RS256 公钥验签 + jti 黑名单吊销复核（网关无状态验签无吊销，
+  即时性由本层守住）；
+- **claims 消费契约零变化**——sub / uid / mobile / role / scopes / type / jti 一字不改，
+  只是签名算法与密钥形态从 HS256/K 换成 RS256/JWKS；
+- **吊销黑名单键名 `auth:deny:{jti}` 零改动**（与用户中心 Redis 键空间一致）。
+
+验签公钥来源二选一：
+
+- `USER_CENTER_JWT_PUBLIC_KEY`——静态 PEM 公钥（离线部署 / 测试）；
+- `USER_CENTER_JWKS_URL`——用户中心 JWKS 端点，按 kid 匹配并缓存（轮换期双 kid 并存）。
 """
 
+import json
 import logging
+import threading
 import time
-import uuid
 
-import bcrypt
 import jwt as pyjwt
 
 from core.biz_codes import BIZ_CODE
@@ -20,34 +28,15 @@ from config.settings import get_settings
 logger = logging.getLogger("yibot.core.security")
 
 TOKEN_TYPE_ACCESS = "access"
-TOKEN_TYPE_REFRESH = "refresh"
 
-# bcrypt 成本因子（passlib 1.7.4 与 bcrypt 5.x 不兼容，故直接使用 bcrypt 库）
-_BCRYPT_ROUNDS = 12
+# 验签算法白名单——只认 RS256（防算法混淆：用公钥当 HMAC 密钥）
+ALLOWED_ALGORITHMS = ["RS256"]
 
+# JWKS 缓存有效期（秒）——轮换期以「kid 未命中」触发强制刷新兜底
+JWKS_CACHE_TTL_SECONDS = 300
 
-def build_user_scopes(uid, role: str = "user", kb_admin: bool = False) -> list[str]:
-    """统一网关身份契约（unify-gateway / spec: gateway-identity）。
-
-    登录时按用户身份生成网关 scopes：权益类资源绑定用户自身
-    （rights:{uid}:read/write），其余为只读通配——OBO 委托调用下
-    用户只能读写自己的权益数据（行级数据权限前提）。
-
-    知识库管理员额外携带 ``kb:*:write``：这是**功能授权**（允许管理知识库），
-    与**数据可见范围**（能管哪些业务域，由 RAG 引擎的授权映射推导）是两道闸门，
-    引擎侧按「scope 命中 ∧ 业务域 ∈ 可见范围」判定——放宽一个不放宽另一个，
-    读写权限不因管理员标记而合并到所有人。
-    """
-    scopes = [
-        "weather:*:read",
-        f"rights:{uid}:read",
-        f"rights:{uid}:write",
-        "store:*:read",
-        "kb:*:read",
-    ]
-    if kb_admin:
-        scopes.append("kb:*:write")
-    return scopes
+_jwks_cache: dict = {"keys": {}, "fetched_at": 0.0}
+_jwks_lock = threading.Lock()
 
 
 class SecurityError(Exception):
@@ -59,177 +48,144 @@ class SecurityError(Exception):
         self.message = message
 
 
-def refresh_key(jti: str) -> str:
-    return f"auth:refresh:{jti}"
-
-
 def deny_key(jti: str) -> str:
+    """吊销黑名单键——**键名零改动**（与用户中心 Redis 键空间一致）。"""
     return f"auth:deny:{jti}"
 
 
-# ---------------- bcrypt ----------------
+def reset_jwks_cache() -> None:
+    """清空 JWKS 缓存（轮换强制刷新 / 测试隔离用）。"""
+    with _jwks_lock:
+        _jwks_cache["keys"] = {}
+        _jwks_cache["fetched_at"] = 0.0
 
-def hash_password(plain: str) -> str:
-    salt = bcrypt.gensalt(rounds=_BCRYPT_ROUNDS)
-    return bcrypt.hashpw(plain.encode("utf-8"), salt).decode("utf-8")
+
+def fetch_jwks(url: str) -> dict:
+    """拉取 JWKS 公钥集文档。"""
+    import httpx
+
+    response = httpx.get(url, timeout=5.0)
+    response.raise_for_status()
+    return response.json()
 
 
-def verify_password(plain: str, hashed: str | None) -> bool:
-    if not hashed:
-        return False
+def _parse_jwks(document: dict) -> dict:
+    """JWKS 文档 → {kid: 公钥对象}（跳过不可用的条目，不影响其余 kid）。"""
+    keys: dict = {}
+    for jwk in (document or {}).get("keys", []):
+        kid = jwk.get("kid")
+        if not kid:
+            continue
+        try:
+            keys[kid] = pyjwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "jwks key unusable: kid=%s err=%s",
+                kid, exc, extra={"event": "jwks_key_invalid"},
+            )
+    return keys
+
+
+def _jwks_keys(force_refresh: bool = False) -> dict:
+    """取公钥集（带 TTL 缓存）。
+
+    拉取失败时**沿用既有缓存**——密钥轮换窗口内的网络抖动不应打断复核。
+    """
+    settings = get_settings()
+    url = settings.USER_CENTER_JWKS_URL
+    if not url:
+        return {}
+    now = time.time()
+    with _jwks_lock:
+        if (
+            not force_refresh
+            and _jwks_cache["keys"]
+            and now - _jwks_cache["fetched_at"] < JWKS_CACHE_TTL_SECONDS
+        ):
+            return _jwks_cache["keys"]
+        try:
+            document = fetch_jwks(url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "jwks fetch failed: %s", exc, extra={"event": "jwks_fetch_failed"}
+            )
+            return _jwks_cache["keys"]
+        keys = _parse_jwks(document)
+        if keys:
+            _jwks_cache["keys"] = keys
+            _jwks_cache["fetched_at"] = now
+        return keys
+
+
+def _load_static_public_key(pem: str):
+    """加载静态 PEM 公钥。"""
+    from cryptography.hazmat.primitives import serialization
+
+    text = pem.replace("\\n", "\n").strip()
     try:
-        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
-    except ValueError:
-        return False
-
-
-# ---------------- 签发与解码 ----------------
-
-def _require_secrets() -> tuple[str, str]:
-    settings = get_settings()
-    if not settings.JWT_SECRET or not settings.JWT_REFRESH_SECRET:
+        return serialization.load_pem_public_key(text.encode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        # 配置错误（不是令牌错误）——显式抛出，避免被误判成 40103
         raise RuntimeError(
-            "JWT_SECRET / JWT_REFRESH_SECRET 未配置：请检查环境变量"
-        )
-    return settings.JWT_SECRET, settings.JWT_REFRESH_SECRET
+            "USER_CENTER_JWT_PUBLIC_KEY 不是合法的 PEM 公钥，请检查配置"
+        ) from exc
 
 
-def _issue(
-    token_type: str, secret: str, ttl_seconds: int, **claims
-) -> tuple[str, str, int]:
-    now = int(time.time())
-    jti = uuid.uuid4().hex
-    payload = {
-        **claims,
-        "type": token_type,
-        "jti": jti,
-        "iat": now,
-        "exp": now + ttl_seconds,
-    }
-    token = pyjwt.encode(payload, secret, algorithm="HS256")
-    return token, jti, payload["exp"]
+def _public_key_for(token: str):
+    """按令牌头解析验签公钥。
 
-
-def _decode(token: str, expected_type: str) -> dict:
+    静态 PEM 优先；否则走 JWKS 按 kid 匹配——kid 未命中即强制刷新一次
+    （密钥轮换期新 kid 上线，旧 kid 在有效期内并存）。
+    """
     settings = get_settings()
-    secret = (
-        settings.JWT_SECRET
-        if expected_type == TOKEN_TYPE_ACCESS
-        else settings.JWT_REFRESH_SECRET
-    )
+    try:
+        header = pyjwt.get_unverified_header(token)
+    except pyjwt.InvalidTokenError as exc:
+        raise SecurityError(BIZ_CODE.TOKEN_INVALID, "令牌无效") from exc
+
+    if header.get("alg") not in ALLOWED_ALGORITHMS:
+        # 显式算法白名单——HS256 等一律拒绝（算法混淆防护）
+        raise SecurityError(BIZ_CODE.TOKEN_INVALID, "令牌算法不受支持")
+
+    if settings.USER_CENTER_JWT_PUBLIC_KEY:
+        return _load_static_public_key(settings.USER_CENTER_JWT_PUBLIC_KEY)
+
+    kid = header.get("kid")
+    keys = _jwks_keys()
+    if kid and kid not in keys:
+        keys = _jwks_keys(force_refresh=True)
+    if kid:
+        key = keys.get(kid)
+        if key is None:
+            raise SecurityError(BIZ_CODE.TOKEN_INVALID, "令牌公钥未知")
+        return key
+    if len(keys) == 1:
+        return next(iter(keys.values()))
+    raise SecurityError(BIZ_CODE.TOKEN_INVALID, "令牌公钥未知")
+
+
+def _decode_access(token: str) -> dict:
+    """RS256 验签 + 过期/类型校验。"""
+    key = _public_key_for(token)
     try:
         payload = pyjwt.decode(
-            token, secret, algorithms=["HS256"]  # 显式算法白名单，防算法混淆
+            token, key, algorithms=ALLOWED_ALGORITHMS  # 显式算法白名单
         )
     except pyjwt.ExpiredSignatureError as exc:
         raise SecurityError(BIZ_CODE.TOKEN_EXPIRED, "令牌已过期") from exc
     except pyjwt.InvalidTokenError as exc:
         raise SecurityError(BIZ_CODE.TOKEN_INVALID, "令牌无效") from exc
-    if payload.get("type") != expected_type or not payload.get("jti"):
+    if payload.get("type") != TOKEN_TYPE_ACCESS or not payload.get("jti"):
         raise SecurityError(BIZ_CODE.TOKEN_INVALID, "令牌类型无效")
     return payload
 
 
-def issue_access_only(
-    uid: int | str, mobile: str, role: str, kb_admin: bool = False
-) -> str:
-    """仅签发 access（Redis 白名单写失败时的登录降级路径，不触碰 Redis）。"""
-    access_secret, _ = _require_secrets()
-    settings = get_settings()
-    token, _, _ = _issue(
-        TOKEN_TYPE_ACCESS, access_secret,
-        settings.JWT_ACCESS_TTL_MIN * 60,
-        uid=uid, mobile=mobile, role=role,
-        sub=str(uid), scopes=build_user_scopes(uid, role, kb_admin),
-    )
-    return token
-
-
-async def issue_token_pair(
-    uid: int | str,
-    mobile: str,
-    role: str,
-    redis,
-    access_ttl_min: int | None = None,
-    refresh_ttl_days: int | None = None,
-    kb_admin: bool = False,
-) -> dict:
-    """签发双令牌并写入 refresh 白名单。"""
-    access_secret, refresh_secret = _require_secrets()
-    settings = get_settings()
-    access_ttl = (access_ttl_min or settings.JWT_ACCESS_TTL_MIN) * 60
-    refresh_ttl = (refresh_ttl_days or settings.JWT_REFRESH_TTL_DAYS) * 24 * 3600
-
-    access_token, _, _ = _issue(
-        TOKEN_TYPE_ACCESS, access_secret, access_ttl,
-        uid=uid, mobile=mobile, role=role,
-        sub=str(uid), scopes=build_user_scopes(uid, role, kb_admin),
-    )
-    refresh_token, refresh_jti, refresh_exp = _issue(
-        TOKEN_TYPE_REFRESH, refresh_secret, refresh_ttl, uid=uid,
-    )
-    await redis.set(refresh_key(refresh_jti), str(uid), ex=max(refresh_ttl, 1))
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "bearer",
-        "expires_in": access_ttl,
-        "refresh_granted": True,
-        "_refresh_jti": refresh_jti,       # 内部字段（revoke 用，不序列化到响应）
-        "_refresh_exp": refresh_exp,
-    }
-
-
 async def verify_access(token: str, redis) -> dict:
-    """校验 access：签名 → exp → type → 黑名单。"""
-    payload = _decode(token, TOKEN_TYPE_ACCESS)
+    """复核 access：RS256 验签 → exp → type → jti 黑名单。
+
+    黑名单键 `auth:deny:{jti}` 与用户中心一致——吊销即时性由本层守住。
+    """
+    payload = _decode_access(token)
     if await redis.get(deny_key(payload["jti"])):
         raise SecurityError(BIZ_CODE.TOKEN_REVOKED, "令牌已吊销")
     return payload
-
-
-def decode_refresh_uid(refresh_token: str) -> int | str | None:
-    """从 refresh 令牌解出 uid（续期时据此取用户的最新授权标记）。
-
-    只做解签与类型校验，不碰 Redis 白名单——白名单的原子轮换仍由
-    ``rotate_refresh`` 负责，这里只是让调用方能先取到用户。
-    """
-    try:
-        payload = _decode(refresh_token, TOKEN_TYPE_REFRESH)
-    except SecurityError:
-        return None
-    return payload.get("uid")
-
-
-async def rotate_refresh(
-    refresh_token: str, redis, *, mobile: str, role: str, kb_admin: bool = False
-) -> dict:
-    """校验 refresh 白名单并原子轮换（GETDEL：单次有效，并发仅一次成功）。"""
-    payload = _decode(refresh_token, TOKEN_TYPE_REFRESH)
-    uid = await redis.getdel(refresh_key(payload["jti"]))
-    if uid is None:
-        raise SecurityError(BIZ_CODE.TOKEN_INVALID, "续期令牌已失效")
-    return await issue_token_pair(
-        payload["uid"] if payload.get("uid") is not None else uid,
-        mobile, role, redis,
-        kb_admin=kb_admin,
-    )
-
-
-async def revoke_tokens(
-    access_token: str | None, refresh_token: str | None, redis
-) -> None:
-    """登出吊销：access jti 入黑名单（TTL=剩余有效期），refresh 白名单删除。"""
-    if access_token:
-        try:
-            payload = _decode(access_token, TOKEN_TYPE_ACCESS)
-            remaining = max(int(payload["exp"] - time.time()), 1)
-            await redis.set(deny_key(payload["jti"]), "1", ex=remaining)
-        except SecurityError:
-            logger.info("revoke skip invalid access token", extra={"event": "revoke"})
-    if refresh_token:
-        try:
-            payload = _decode(refresh_token, TOKEN_TYPE_REFRESH)
-            await redis.delete(refresh_key(payload["jti"]))
-        except SecurityError:
-            logger.info("revoke skip invalid refresh token", extra={"event": "revoke"})

@@ -33,12 +33,10 @@ class Settings(BaseSettings):
     LLM_CIRCUIT_FAIL_THRESHOLD: int = 3
     LLM_CIRCUIT_COOLDOWN: int = 300  # 秒
 
-    # ---- 鉴权（P1：使用点校验非空；unify-gateway 起密钥仅经 .env/环境变量注入，
-    #      禁止代码内默认值——JWT_SECRET 须为网关根密钥 K 三处同源）----
-    JWT_SECRET: str = ""
-    JWT_REFRESH_SECRET: str = ""
-    JWT_ACCESS_TTL_MIN: int = 30
-    JWT_REFRESH_TTL_DAYS: int = 7
+    # ---- 鉴权（剥离后：签发归用户中心，YiBot 只验不签）----
+    # 验签公钥来源二选一：静态 PEM 公钥（离线/测试）或用户中心 JWKS 端点（按 kid 匹配 + 缓存）
+    USER_CENTER_JWT_PUBLIC_KEY: str = ""
+    USER_CENTER_JWKS_URL: str = ""
     AUTH_ENABLED: bool = True
     # 过渡期 query user_id 兼容通道（前端切换验收 + 一个发布周期后置 False 下线）
     AUTH_LEGACY_QUERY_COMPAT: bool = True

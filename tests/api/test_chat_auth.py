@@ -5,6 +5,7 @@ AUTH_ENABLED=false 止血放行、垃圾令牌拒绝、thread_id/uid 归一化�
 会话历史数据隔离。
 """
 
+from support import mint_access_token
 import logging
 
 import pytest
@@ -22,7 +23,6 @@ from api.responses import BIZ_CODE, TraceIdMiddleware, register_exception_handle
 from core import security
 from data.mysql.conn import Base
 from data.mysql.models.session import Session
-from data.mysql.models.user import User
 
 
 class FakeGraph:
@@ -55,8 +55,7 @@ def client_fixture(env):
         poolclass=StaticPool,
     )
     Session.__table__.c.id.type = BigInteger().with_variant(Integer(), "sqlite")
-    User.__table__.c.id.type = BigInteger().with_variant(Integer(), "sqlite")
-    Base.metadata.create_all(engine, tables=[Session.__table__, User.__table__])
+    Base.metadata.create_all(engine, tables=[Session.__table__])
     session_factory = sessionmaker(bind=engine)
 
     from data.redis_client import close_redis, init_redis
@@ -87,7 +86,7 @@ def client_fixture(env):
 
 
 def _token(app, uid=1):
-    return security.issue_access_only(uid, "13800000001", "user")
+    return mint_access_token(uid, "13800000001", "user")
 
 
 def _ask(client, app, uid=1, query_user_id=None, with_token=True):

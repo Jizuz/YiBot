@@ -13,7 +13,8 @@ from config.settings import Settings, get_settings
 def _fresh(monkeypatch, **env_items):
     """构造一个不读 .env、只受 os.environ 影响的 Settings。"""
     for key in (
-        "JWT_SECRET", "JWT_REFRESH_SECRET", "AMAP_KEY", "GLM_MODEL_ID",
+        "USER_CENTER_JWKS_URL", "USER_CENTER_JWT_PUBLIC_KEY",
+        "AMAP_KEY", "GLM_MODEL_ID",
         "LLM_DAILY_TOKEN_QUOTA", "REDIS_HOST",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -26,27 +27,31 @@ def test_defaults(monkeypatch):
     settings = _fresh(monkeypatch)
     assert settings.AUTH_ENABLED is True
     assert settings.QUOTA_ENFORCE is True
-    assert settings.JWT_ACCESS_TTL_MIN == 30
-    assert settings.JWT_REFRESH_TTL_DAYS == 7
     assert settings.LLM_DAILY_TOKEN_QUOTA == 50000
     assert settings.QUOTA_WARN_RATIO == 0.8
     assert settings.LLM_TEMPERATURE == 0.7
     assert settings.LLM_TIMEOUT_SECONDS > 0
     assert settings.LLM_MAX_RETRIES >= 0
+    # 签发密钥随身份域剥离——配置里不得再有 JWT_SECRET / JWT_REFRESH_SECRET
+    assert not hasattr(settings, "JWT_SECRET")
+    assert not hasattr(settings, "JWT_REFRESH_SECRET")
+    # 验签公钥来源：静态 PEM 或用户中心 JWKS
+    assert settings.USER_CENTER_JWT_PUBLIC_KEY == ""
+    assert settings.USER_CENTER_JWKS_URL == ""
 
 
 def test_env_override(monkeypatch):
     settings = _fresh(
         monkeypatch,
-        JWT_SECRET="s1",
-        JWT_REFRESH_SECRET="s2",
+        USER_CENTER_JWKS_URL="http://127.0.0.1:18090/.well-known/jwks.json",
+        USER_CENTER_JWT_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\nFAKE\n-----END PUBLIC KEY-----",
         AMAP_KEY="amap-new",
         GLM_MODEL_ID="glm-4",
         LLM_DAILY_TOKEN_QUOTA="100",
         REDIS_HOST="10.0.0.2",
     )
-    assert settings.JWT_SECRET == "s1"
-    assert settings.JWT_REFRESH_SECRET == "s2"
+    assert settings.USER_CENTER_JWKS_URL == "http://127.0.0.1:18090/.well-known/jwks.json"
+    assert "BEGIN PUBLIC KEY" in settings.USER_CENTER_JWT_PUBLIC_KEY
     assert settings.AMAP_KEY == "amap-new"
     assert settings.GLM_MODEL_ID == "glm-4"
     assert settings.LLM_DAILY_TOKEN_QUOTA == 100

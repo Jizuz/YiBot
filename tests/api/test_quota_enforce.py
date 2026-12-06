@@ -5,6 +5,7 @@
 剩余量预警话术。
 """
 
+from support import mint_access_token
 import asyncio
 
 import pytest
@@ -20,12 +21,12 @@ from api.chat import router as chat_router
 from api.deps.auth import get_current_user
 from api.deps.db import get_db
 from api.responses import BIZ_CODE, TraceIdMiddleware, register_exception_handlers
-from api.routes.auth import router as auth_router
+from api.routes.quota import router as quota_router
 from core import quota
 from core import security
 from data.redis_client import close_redis, init_redis
+from data.mysql.models.session import Session
 from data.mysql.conn import Base
-from data.mysql.models.user import User
 from model.callbacks.token_meter import TokenMeterCallbackHandler
 
 
@@ -65,8 +66,7 @@ def client_fixture(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    User.__table__.c.id.type = BigInteger().with_variant(Integer(), "sqlite")
-    Base.metadata.create_all(engine, tables=[User.__table__])
+    Base.metadata.create_all(engine, tables=[Session.__table__])
     session_factory = sessionmaker(bind=engine)
     redis = init_redis(fake=True)
 
@@ -84,7 +84,7 @@ def client_fixture(monkeypatch):
             db.close()
 
     app.include_router(chat_router)
-    app.include_router(auth_router)
+    app.include_router(quota_router)
     app.dependency_overrides[get_db] = override_get_db
 
     with TestClient(app, raise_server_exceptions=False) as test_client:
@@ -96,7 +96,7 @@ def client_fixture(monkeypatch):
 
 
 def _auth_headers():
-    token = security.issue_access_only(9, "13800000009", "user")
+    token = mint_access_token(9, "13800000009", "user")
     return {"Authorization": f"Bearer {token}"}
 
 

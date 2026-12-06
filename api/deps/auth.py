@@ -1,5 +1,11 @@
-"""身份依赖：get_current_user（T10：令牌校验 + AUTH_ENABLED 开关 + query 兼容通道）。
+"""身份依赖：get_current_user（令牌复核 + AUTH_ENABLED 开关 + query 兼容通道）。
 
+剥离后的职责边界（design D4）：
+
+- **复核层只留「验签 + 黑名单」**——用户中心签发，YiBot 用 RS256 公钥验签，
+  再查 jti 黑名单（`auth:deny:{jti}`）守吊销即时性；
+- **不再查用户库**——封号/禁用的即时性由用户中心侧承担（吊销令牌 + 销毁会话），
+  复核层不依赖用户表（用户表已随身份域剥离迁至用户中心）；
 - 身份一律以令牌 uid 为准（query/body user_id 仅作过渡期兼容回退，且必须告警）；
 - AUTH_ENABLED=false：止血放行（身份回退 query user_id，仍需携带）；
 - AUTH_LEGACY_QUERY_COMPAT=false：兼容通道彻底下线。
@@ -10,11 +16,9 @@ import logging
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from api.deps.db import get_db
 from api.responses import BIZ_CODE, BizError
 from core.security import SecurityError, verify_access
 from data.redis_client import get_redis
-from data.mysql import user_repository
 
 logger = logging.getLogger("yibot.api.auth")
 
@@ -45,7 +49,6 @@ def _legacy_identity(raw_user_id: str, reason: str) -> dict:
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-    db=Depends(get_db),
 ) -> dict:
     from config.settings import get_settings
 
@@ -64,7 +67,8 @@ async def get_current_user(
     gateway_uid = request.headers.get("X-User-Id") if settings.TRUST_GATEWAY_IDENTITY else None
     if gateway_uid:
         adopted_uid = normalize_uid(gateway_uid)
-        # 复核一：透传令牌本地验签 + jti 黑名单（网关无状态验签无吊销，即时性由本层守住）
+        # 复核：透传令牌本地验签（RS256 公钥）+ jti 黑名单（网关无状态验签无吊销，
+        # 即时性由本层守住）
         if credentials is not None:
             try:
                 payload = await verify_access(credentials.credentials, redis)
@@ -88,11 +92,6 @@ async def get_current_user(
                 extra={"event": "gateway_identity_no_token"},
             )
             token_payload = {}
-        # 复核二：DB 禁用（30min 窗口内封号即时生效）
-        user = user_repository.query_user(db, adopted_uid) \
-            if isinstance(adopted_uid, int) else None
-        if user is not None and user.disabled:
-            raise BizError(BIZ_CODE.TOKEN_INVALID, "令牌无效")
         return {
             "uid": adopted_uid,
             "mobile": token_payload.get("mobile"),
@@ -110,18 +109,9 @@ async def get_current_user(
     except SecurityError as exc:
         raise BizError(exc.code, exc.message) from exc
 
-    uid = normalize_uid(payload.get("uid"))
-    # JWT 30min 窗口内的禁用即时生效：复核用户状态
-    user = user_repository.query_user(db, uid) if isinstance(uid, int) else None
-    if user is None and isinstance(uid, str):
-        user = user_repository.query_user_by_mobile(db, payload.get("mobile", ""))
-    if user is not None and user.disabled:
-        raise BizError(BIZ_CODE.TOKEN_INVALID, "令牌无效")
-
     return {
-        "uid": uid,
+        "uid": normalize_uid(payload.get("uid")),
         "mobile": payload.get("mobile"),
         "role": payload.get("role", "user"),
         "compat": False,
     }
-

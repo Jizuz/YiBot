@@ -14,7 +14,7 @@ flowchart TB
     subgraph GW["DubheHub 统一网关 :19080 (唯一入口)"]
         GW1["/agent/v1/chat/completions<br/>sse 模式: 心跳 / 双通道取消 / 零改写透传"]
         GW2["/user/* /chat/*<br/>auth 模式: 验签 → Redis 限流 → 剥伪造头 → 注入身份头"]
-        GW3["/user/login<br/>直通限流 (登录即注册)"]
+        GW3["/oauth/* /portal/*<br/>直通限流 → user-center (登录/续期/登出)"]
         GW4["/agent/v1/mcp/yibot-tools<br/>mcp 模式: Scope L1/L2 行级权限 → 凭证即焚"]
     end
 
@@ -42,7 +42,7 @@ flowchart TB
 **YiBot 在网关架构中的双重角色**：
 
 - **业务 Agent**：MCP 工具调用全部经网关——鉴权 / Scope 行级权限 / 熔断限流由网关承担，服务发现与负载均衡下沉 APISIX（Nacos discovery），YiBot 侧不留双轨实现；
-- **会话管理面（session-service）**：`/user/login` 签发**网关可验签格式**的 access（`sub` + `scopes`，密钥 = 网关根密钥 K）——登录 / 续期 / 吊销 / 封号语义归属 YiBot，网关只验签；登录响应结构不变（前端无感），refresh 独立密钥不经网关。
+- **身份域已剥离（2026-12 技改）**：登录 / 续期 / 登出 / 封号语义**整体迁至 user-center**（平台唯一 OpenID Provider）。本仓不再持有任何签发密钥，只做**复核**：RS256 公钥验签 + jti 黑名单吊销复核（`auth:deny:{jti}`，键名零改动）。网关验签面同步切 RS256 / JWKS（公钥来自 `/oauth/**` 与 `/.well-known/jwks.json`）。
 
 ### 1.2 四层分层与依赖方向
 
@@ -280,7 +280,8 @@ sequenceDiagram
 
 | 分组 | 路径 | 说明 |
 |---|---|---|
-| 鉴权（网关直通/透传） | `POST /user/login` `/user/token/refresh` `/user/logout` `GET /user/quota` | 登录即注册 / 原子轮换 / 吊销 / 用量查询 |
+| 配额（网关 auth） | `GET /user/quota` | 用量查询（入参与响应结构不变） |
+| 身份（已迁 user-center） | `POST /oauth/authorize` `/oauth/token` `/oauth/logout` | 登录 / 续期 / 吊销（**由 user-center 承载**，本仓不再提供） |
 | OpenAI 兼容（网关 sse） | `POST /v1/chat/completions` `/v1/chat/cancel` | 流式 chunk+[DONE] / 幂等取消 |
 | 问诊（网关 auth） | `GET /chat/agent` `/chat/llm` `/chat/message/save` `/chat/session/*` | 多 Agent 问诊 / 消息 / 会话（属主校验） |
 | 模型健康 | `GET /llm/status` | 候选链 / 熔断状态 / 当前主模型 |
@@ -292,7 +293,7 @@ sequenceDiagram
 
 ### 6.1 部署与配置（`.env`，模板见 `.env.example`）
 
-- **`JWT_SECRET` 必须与网关根密钥 K 三处同源**（YiBot `.env` / DubheHub 路由 `jwt_secret` / 控制面 `AGENT_GW_JWT_SECRET`），代码内无默认值——不一致即全网关 401；
+- **本仓无签发密钥**：验签公钥来源二选一——`USER_CENTER_JWKS_URL`（用户中心 JWKS 端点，按 kid 匹配 + 缓存，推荐）或 `USER_CENTER_JWT_PUBLIC_KEY`（静态 PEM 公钥，离线部署）；两者都配时以静态 PEM 优先。网关侧验签密钥同步切 RS256 / JWKS（DubheHub 路由 `jwt_secret` 不再用于用户令牌）；
 - `LLM_PROVIDERS` 为 JSON 数组候选链（有序），未配置自动回退 `GLM_*` 单候选（零配置迁移）；备选模型须先通过**结构化输出兼容验证**再纳入候选；
 - MySQL / Redis / `AMAP_KEY` 等全部经环境变量注入，密钥禁止入库入码。
 
@@ -317,7 +318,7 @@ sequenceDiagram
 
 ```bash
 # Python 3.13；依赖 FastAPI + LangGraph/LangChain + pyjwt + fakeredis + alembic
-cp .env.example .env   # GLM/MySQL/Redis/AMAP/JWT_SECRET(=根密钥K) 等
+cp .env.example .env   # GLM/MySQL/Redis/AMAP/USER_CENTER_JWKS_URL 等
 
 # 1) 依赖基础设施：MySQL :3306 / Redis :6379 / mcp-servers :8090（Java SpringAI，独立仓库）
 # 2) DubheHub 统一网关 :19080（控制面 + APISIX + 一次性注册，见 docs/网关对接改造.md）
@@ -329,7 +330,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 ## 8. 测试与质量
 
 ```bash
-.venv/bin/python -m pytest tests/ -q                  # 319 项全绿（TDD 红→绿可追溯）
+.venv/bin/python -m pytest tests/ -q                  # 314 项全绿（TDD 红→绿可追溯）
 .venv/bin/python scripts/check_layering.py            # 依赖方向静态检查（api→orchestration→model/tools→data）
 .venv/bin/python scripts/test_mcp_gateway_offline.py  # 网关通道离线自测
 ```

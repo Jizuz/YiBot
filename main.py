@@ -4,8 +4,7 @@ from fastapi.concurrency import asynccontextmanager
 
 from orchestration.supervisor import build_graph
 from api.chat import router as ChatRouter
-from api.user import router as UserRouter
-from api.routes.auth import router as AuthRouter
+from api.routes.quota import router as QuotaRouter
 from api.routes.llm_status import router as LlmStatusRouter
 from api.openai_compat import router as OpenAICompatRouter
 from api.responses import TraceIdMiddleware, register_exception_handlers
@@ -68,8 +67,7 @@ app.add_middleware(GatewayContextMiddleware)
 register_exception_handlers(app)
 
 app.include_router(ChatRouter)
-app.include_router(UserRouter)
-app.include_router(AuthRouter)
+app.include_router(QuotaRouter)
 app.include_router(LlmStatusRouter)
 app.include_router(OpenAICompatRouter)
 

@@ -1,7 +1,7 @@
 """Alembic 环境（T22）：连接串来自环境变量 DATABASE_URI（不落文件）。
 
-基线策略：user / session / session_message 纳入版本管理；
-checkpointer 三表由 AIOMySQLSaver 自管（managed-externally，不纳管）。
+基线策略：仅 session / session_message 纳入版本管理（user 表随身份域迁至用户中心，
+本仓不再纳管）；checkpointer 三表由 AIOMySQLSaver 自管（managed-externally，不纳管）。
 """
 
 import os
@@ -12,7 +12,6 @@ from sqlalchemy import engine_from_config, pool
 
 from data.mysql.conn import Base
 from data.mysql.models.session import Session, SessionMessage  # noqa: F401
-from data.mysql.models.user import User  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:
