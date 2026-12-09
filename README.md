@@ -289,6 +289,45 @@ sequenceDiagram
 
 统一响应 `{code, msg, data, trace_id}`；业务码：`0` 成功 / `40101-40105` 鉴权（未登录 / 过期 / 无效 / 吊销 / 凭证错误）/ `42901` 配额 / `50000` 系统。
 
+### 5.1 对接方法（谁调本系统、怎么调）
+
+| 调用方 | 路径 | 鉴权 | 说明 |
+| --- | --- | --- | --- |
+| Chatte 前端 | `/agent/v1/chat/completions`（经网关 sse） | `Authorization: Bearer {用户 access}` | OpenAI 兼容 chunk 流 + `[DONE]`；网关心跳 `: keepalive` 按 SSE 规范忽略 |
+| Chatte 前端 | `/chat/agent` `/chat/llm` `/chat/session/*` `/chat/message/save`（经网关 auth） | 同上 | 多 Agent 问诊 / 会话 / 消息；网关注入 `X-User-Id` / `X-User-Scopes` 身份头 |
+| Chatte 前端 | `/user/quota`（经网关 auth） | 同上 | 配额查询（入参与响应结构不变） |
+| 网关 → 本系统 | `/v1/chat/completions` `/v1/chat/cancel` | 网关转发 + 身份头 | 网关剥伪造头后注入真实身份头；本系统双源复核（采纳头 + 本地验签 + jti 黑名单） |
+| 本系统 → 网关 | `/agent/v1/mcp/yibot-tools` | `agent-token` + `X-On-Behalf-Of: {用户 access}` | 6 个 MCP 工具；行级数据权限以 OBO 用户 scopes 为准 |
+
+**令牌消费约定**（本系统只做**复核**，不签发）：
+
+| 声明 | 本系统的用法 |
+| --- | --- |
+| `sub` / `uid` | 用户唯一标识（`user-{uid}-{session_id}` 组 thread_id，**格式不可变更**） |
+| `scopes` | 资源级授权（`rights:{uid}:read` / `kb:{域}:write` …），越权即 403 |
+| `type` | 区分 access / id_token（复核层拒绝把 id_token 当 access 用） |
+| `jti` | 吊销黑名单键（`auth:deny:{jti}`），登出/封号即时生效 |
+| `mobile` / `role` | 业务上下文（不作为鉴权依据） |
+
+**调用示例**：
+
+```bash
+# 前端视角：问诊（经网关）
+curl -N http://127.0.0.1:19080/agent/v1/chat/completions \
+  -H "Authorization: Bearer $USER_ACCESS_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"agent","messages":[{"role":"user","content":"我头痛三天了"}],"stream":true}'
+
+# 本系统视角：调网关的 MCP 路由（服务身份 + 用户委托）
+curl -X POST http://127.0.0.1:19080/agent/v1/mcp/yibot-tools \
+  -H "Authorization: Bearer $AGENT_TOKEN" \
+  -H "X-On-Behalf-Of: $USER_ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_knowledge_base","arguments":{"query":"感冒"}}}'
+```
+
+**接入自检**：`scripts/test_mcp_gateway_offline.py`（网关通道离线自测）· `scripts/check_layering.py`（依赖方向）·
+`docs/网关对接改造.md`（代码级事实索引）。
+
 ## 6. 注意点
 
 ### 6.1 部署与配置（`.env`，模板见 `.env.example`）
@@ -314,17 +353,48 @@ sequenceDiagram
 - `stream=false` 兼容路径返回整段 JSON（非 token 级流式）；
 - 意图队列随会话 Checkpointer 存活，**跨会话不共享**。
 
-## 7. 快速开始
+## 7. 启动流程
+
+### 7.1 前置依赖
+
+| 组件 | 地址 | 必需 | 说明 |
+| --- | --- | --- | --- |
+| Python | 3.13（`.venv`） | ✅ | FastAPI + LangGraph/LangChain + pyjwt + alembic |
+| MySQL | `:3306` | ✅ | 业务表 + LangGraph Checkpointer |
+| Redis | `:6379` | ✅ | 会话 / 令牌 / 配额计数 |
+| DubheHub 网关 | `:19080` | ✅ | 唯一入口（控制面 :18081 + 一次性注册） |
+| user-center | `:18090` | ✅ | 身份域：JWKS 公钥来源（`USER_CENTER_JWKS_URL`） |
+| mcp-servers | `:8090` | 工具能力必需 | 6 个 MCP 工具；经网关 `/agent/v1/mcp/*` |
+| HolaRAG | `:8080` | 知识库检索必需 | 检索后端；不可用时科普链路降级转「采集→分诊」 |
+| LLM 供应商 | `LLM_PROVIDERS` | ✅ | JSON 数组候选链（有序）；未配置回退 `GLM_*` 单候选 |
+
+### 7.2 启本系统
 
 ```bash
-# Python 3.13；依赖 FastAPI + LangGraph/LangChain + pyjwt + fakeredis + alembic
 cp .env.example .env   # GLM/MySQL/Redis/AMAP/USER_CENTER_JWKS_URL 等
-
-# 1) 依赖基础设施：MySQL :3306 / Redis :6379 / mcp-servers :8090（Java SpringAI，独立仓库）
-# 2) DubheHub 统一网关 :19080（控制面 + APISIX + 一次性注册，见 docs/网关对接改造.md）
-# 3) 后端
+.venv/bin/pip install -r requirements.txt
 uvicorn main:app --host 0.0.0.0 --port 8000
-# 4) 前端：Chatte 为独立仓库（React 19），VITE_API_BASE_URL 指向网关 :19080
+```
+
+### 7.3 全系统启动顺序（自底向上）
+
+```
+1. MySQL :13306（开发库）+ Redis :6379
+2. DubheHub 网关 :19080（docker compose）+ 控制面 :18081
+3. user-center :18090（AS / JWKS）
+4. HolaRAG :8080 · mcp-servers :8090
+5. YiBot :8000   ← 本系统
+6. Chatte :5173 · Station :5174（前端）
+```
+
+> 顺序不可颠倒：本仓的验签公钥来自 user-center 的 JWKS；工具调用与知识库检索都经网关。
+
+### 7.4 验证
+
+```bash
+curl -s http://127.0.0.1:8000/llm/status            # 模型候选链 / 熔断状态
+.venv/bin/python -m pytest tests/ -q                  # 全量测试
+.venv/bin/python scripts/check_layering.py            # 依赖方向零违规
 ```
 
 ## 8. 测试与质量
